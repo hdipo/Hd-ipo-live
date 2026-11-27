@@ -666,6 +666,23 @@ function parseChittorgarhDetailHtml(
       ? 'Average / Stable'
       : 'Weak / Risky Fundamentals';
 
+  // Stage awareness from issueDetails dates (IST) so closed/listed IPOs never get "Day-3 QIB" / "Bidding Pending" text
+  const todayIstIso = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const parseDateIsoSafe = (raw?: string): string => {
+    if (!raw) return '';
+    const m = String(raw).match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+    const t = Date.parse(String(raw).replace(/(\d+)(st|nd|rd|th)/gi, '$1'));
+    return Number.isFinite(t) ? new Date(t + 5.5 * 3600000).toISOString().slice(0, 10) : '';
+  };
+  const openIso = parseDateIsoSafe(issueDetails.openDate);
+  const closeIso = parseDateIsoSafe(issueDetails.closeDate);
+  const listIso = parseDateIsoSafe(issueDetails.listingDate);
+  const isListed = Boolean(listIso && todayIstIso >= listIso);
+  const isClosed = Boolean(!isListed && closeIso && todayIstIso > closeIso);
+  const isPostClose = isListed || isClosed;
+  const isUpcoming = Boolean(!isPostClose && openIso && todayIstIso < openIso);
+
   // Market Demand Score (0 - 10)
   let demandScore = 5.0;
   const demandReasons: string[] = [];
@@ -674,40 +691,66 @@ function parseChittorgarhDetailHtml(
 
   if (totSub === null) {
     demandScore = 5.0;
-    demandReasons.push('Bidding data abhi start nahi hua ya update ho raha hai (Day 2/3 QIB demand zaroor dekhein).');
+    if (isPostClose) {
+      demandReasons.push('Is closed/listed IPO ka exact historical subscription breakup exchange feed mein available nahi hai.');
+    } else if (isUpcoming) {
+      demandReasons.push('Offer abhi open nahi hua hai — bidding shuru hone par live QIB aur Total subscription yahan update hogi.');
+    } else {
+      demandReasons.push('Bidding data abhi start nahi hua ya update ho raha hai (Day 2/3 QIB demand zaroor dekhein).');
+    }
   } else {
     if (totSub >= 30) {
       demandScore = 9.0;
-      demandReasons.push(`Total subscription ${entry.subTotal} — market mein zabardast craze hai.`);
+      demandReasons.push(isPostClose
+        ? `Final Total subscription ${entry.subTotal} rahi — market mein zabardast craze tha.`
+        : `Total subscription ${entry.subTotal} — market mein zabardast craze hai.`);
     } else if (totSub >= 10) {
       demandScore = 7.8;
-      demandReasons.push(`Total subscription ${entry.subTotal} — strong investor interest.`);
+      demandReasons.push(isPostClose
+        ? `Final Total subscription ${entry.subTotal} rahi — strong investor interest.`
+        : `Total subscription ${entry.subTotal} — strong investor interest.`);
     } else if (totSub >= 3) {
       demandScore = 6.5;
-      demandReasons.push(`Total subscription ${entry.subTotal} — decent demand.`);
+      demandReasons.push(isPostClose
+        ? `Final Total subscription ${entry.subTotal} rahi — decent demand.`
+        : `Total subscription ${entry.subTotal} — decent demand.`);
     } else if (totSub >= 1) {
       demandScore = 5.4;
-      demandReasons.push(`Total subscription ${entry.subTotal} — normal/early demand.`);
+      demandReasons.push(isPostClose
+        ? `Final Total subscription ${entry.subTotal} rahi — moderate/normal demand.`
+        : `Total subscription ${entry.subTotal} — normal/early demand.`);
     } else {
       demandScore = 3.5;
-      demandReasons.push(`Total subscription abhi sirf ${entry.subTotal} hai — weak demand.`);
+      demandReasons.push(isPostClose
+        ? `Final Total subscription sirf ${entry.subTotal} rahi — weak demand.`
+        : `Total subscription abhi sirf ${entry.subTotal} hai — weak demand.`);
     }
 
     if (qibSub !== null) {
       if (qibSub >= 15) {
         demandScore = Math.min(9.6, demandScore + 0.8);
-        demandReasons.push(`QIB (Bade Institutions) ne ${entry.subQib} bhara hai — smart money confidence strong hai.`);
+        demandReasons.push(isPostClose
+          ? `Final QIB (Bade Institutions) ne ${entry.subQib} bhara — smart money confidence strong tha.`
+          : `QIB (Bade Institutions) ne ${entry.subQib} bhara hai — smart money confidence strong hai.`);
       } else if (qibSub >= 5) {
-        demandReasons.push(`QIB Institutional demand ${entry.subQib} — achha institutional interest hai.`);
+        demandReasons.push(isPostClose
+          ? `Final QIB Institutional demand ${entry.subQib} rahi — achha institutional interest.`
+          : `QIB Institutional demand ${entry.subQib} — achha institutional interest hai.`);
       } else if (qibSub >= 1) {
-        demandReasons.push(`QIB Institutional demand abhi ${entry.subQib} (5x se kam) hai.`);
+        demandReasons.push(isPostClose
+          ? `Final QIB Institutional demand ${entry.subQib} (5x se kam) rahi.`
+          : `QIB Institutional demand abhi ${entry.subQib} (5x se kam) hai.`);
       } else {
         demandScore = Math.max(2.5, demandScore - 0.6);
-        demandReasons.push(`QIB demand abhi ${entry.subQib} (1x se kam) hai.`);
+        demandReasons.push(isPostClose
+          ? `Final QIB demand sirf ${entry.subQib} (1x se kam) rahi.`
+          : `QIB demand abhi ${entry.subQib} (1x se kam) hai.`);
       }
     }
     if (entry.applications) {
-      demandReasons.push(`Total ${entry.applications} applications lag chuki hain.`);
+      demandReasons.push(isPostClose
+        ? `Total ${entry.applications} applications lagi thi.`
+        : `Total ${entry.applications} applications lag chuki hain.`);
     }
   }
 
@@ -719,19 +762,66 @@ function parseChittorgarhDetailHtml(
   demandScore = Number(demandScore.toFixed(1));
   const demandLabel =
     totSub === null
-      ? 'Bidding Pending'
+      ? (isPostClose ? 'Sub Data N/A' : (isUpcoming ? 'Upcoming (Not Open)' : 'Bidding Pending'))
       : demandScore >= 7.5
       ? 'High Market Demand'
       : demandScore >= 5.5
       ? 'Moderate Demand'
       : 'Low Demand';
 
-  // Combine Business Strength vs Market Demand into clear Hinglish diagnosis
+  // Combine Business Strength vs Market Demand into clear stage-accurate Hinglish diagnosis
   let verdictType: IpoFinancialsReport['analysis']['verdictType'];
   let verdictHeadline: string;
   let verdictSummary: string;
+  const subTag = `${entry.subTotal ? `Total ${entry.subTotal}` : 'Total N/A'}, QIB ${entry.subQib || '0x'}`;
 
-  if (bizScore >= 6.8 && demandScore >= 7.0) {
+  if (isListed) {
+    if (bizScore >= 6.8 && demandScore >= 7.0) {
+      verdictType = 'both_strong';
+      verdictHeadline = '💎 Strong Company + Strong IPO Demand (Listed)';
+      verdictSummary = `Company ke financials mazboot hain aur IPO mein final demand (${subTag}) bhi strong rahi. Listing ke baad live price, VWAP aur Day Low SL ke hisab se position manage karein.`;
+    } else if (bizScore >= 6.8 && demandScore < 7.0) {
+      verdictType = 'business_strong';
+      verdictHeadline = '🏭 Strong Business Fundamentals (IPO Demand Moderate Rahi)';
+      verdictSummary = `Company ke pichhle financials aur business model solid hain, halanki final IPO demand moderate (${subTag}) rahi. Listed stock mein quarterly results aur Post-Listing SL track karein.`;
+    } else if (bizScore < 6.8 && demandScore >= 7.0) {
+      verdictType = 'demand_hype';
+      verdictHeadline = '🔥 IPO Demand High Rahi — Par Financials/Valuation Par Dhyan Dein';
+      verdictSummary = `IPO mein final subscription (${subTag}) zabardast rahi, lekin fundamentals/valuation average ya risky hain. Listed stock mein tight Stop Loss ke saath hi hold karein ya profit trail karein.`;
+    } else {
+      verdictType = 'weak';
+      verdictHeadline = '⚠️ Financials Average/Weak + IPO Demand Bhi Kam Rahi';
+      verdictSummary = `Company ke pichhle financials mein strong strength nahi dikhi aur final IPO demand bhi kam (${subTag}) rahi. Listed stock mein fresh entry risky ho sakti hai — strict Stop Loss aur VWAP trend follow karein.`;
+    }
+  } else if (isClosed) {
+    if (bizScore >= 6.8 && demandScore >= 7.0) {
+      verdictType = 'both_strong';
+      verdictHeadline = '💎 Kaam Bhi Strong + Final IPO Demand Bhi High Rahi!';
+      verdictSummary = `Bidding band ho chuki hai — company ke financials mazboot hain aur final subscription (${subTag}) bhi strong rahi. Listing day par pre-open aur VWAP momentum track karein.`;
+    } else if (bizScore >= 6.8 && demandScore < 7.0) {
+      verdictType = 'business_strong';
+      verdictHeadline = '🏭 Company Ka Kaam Strong Hai (Final Demand Moderate Rahi)';
+      verdictSummary = `Bidding close ho chuki hai. Company ke financials solid hain, jabki final subscription moderate (${subTag}) rahi — allotment ke baad long-term quality dekhein.`;
+    } else if (bizScore < 6.8 && demandScore >= 7.0) {
+      verdictType = 'demand_hype';
+      verdictHeadline = '🔥 Final Demand High Rahi — Par Financials/Valuation Risky';
+      verdictSummary = `IPO mein final demand (${subTag}) strong rahi, par fundamentals/valuation average ya risky hain. Listing day par gain book karna ya tight Stop Loss lagana safe rehta hai.`;
+    } else {
+      verdictType = 'weak';
+      verdictHeadline = '⚠️ Financials Average/Weak + Final IPO Demand Bhi Kam Rahi';
+      verdictSummary = `Bidding band ho chuki hai — na toh financials mein strong strength dikhi aur na hi final demand (${subTag}) tez rahi. Listing par cautious rahein aur strict SL rakhein.`;
+    }
+  } else if (isUpcoming && totSub === null) {
+    if (bizScore >= 6.8) {
+      verdictType = 'business_strong';
+      verdictHeadline = '🏭 Strong RHP Financials — Bidding Abhi Shuru Nahi Hui';
+      verdictSummary = 'Company ke pichhle saalon ke financials solid lag rahe hain. Offer open hone par Day-2/Day-3 QIB subscription aur GMP dekh kar apply karne ka faisla lein.';
+    } else {
+      verdictType = 'weak';
+      verdictHeadline = '⏳ Bidding Abhi Shuru Nahi Hui — RHP Financials Average/Weak';
+      verdictSummary = 'Is upcoming IPO ki bidding abhi start nahi hui hai, par RHP financials/valuation average lag rahe hain. Offer open hone ke baad Day-3 QIB demand zaroor check karein.';
+    }
+  } else if (bizScore >= 6.8 && demandScore >= 7.0) {
     verdictType = 'both_strong';
     verdictHeadline = '💎 Kaam Bhi Strong Hai + Market Demand Bhi High!';
     verdictSummary =

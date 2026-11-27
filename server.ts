@@ -397,7 +397,7 @@ async function getLiveChittorgarhFeed(forceRefresh = false): Promise<CachedFeed>
       subscriptionAsOn,
       applications,
       gmp: applications ? `${applications} bids` : exchange,
-      registrar: leadManager || exchange,
+      registrar: 'Check RHP',
       exchange,
       nseSymbol,
       highlight: [

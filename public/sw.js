@@ -1,4 +1,4 @@
-const CACHE_NAME = "hd-ipo-v41";
+const CACHE_NAME = "hd-ipo-v44";
 const ASSETS = [
   "/",
   "/style.css",
@@ -43,5 +43,17 @@ self.addEventListener("fetch", (e) => {
   }
   e.respondWith(
     fetch(e.request).catch(() => caches.match(e.request))
+  );
+});
+
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientsArr) => {
+      for (const client of clientsArr) {
+        if ("focus" in client) return client.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow("/");
+    })
   );
 });
