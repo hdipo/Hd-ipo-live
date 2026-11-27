@@ -1,4 +1,4 @@
-const CACHE_NAME = "hd-ipo-v33";
+const CACHE_NAME = "hd-ipo-v41";
 const ASSETS = [
   "/",
   "/style.css",

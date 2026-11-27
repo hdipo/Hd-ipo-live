@@ -45,6 +45,9 @@ export interface IpoFinancialsReport {
     issueSize: string;
     priceBand: string;
     faceValue: string;
+    openDate?: string;
+    closeDate?: string;
+    allotmentDate?: string;
     listingDate: string;
     registrar: string;
     saleType: string;
@@ -480,6 +483,25 @@ function parseChittorgarhDetailHtml(
       continue;
     }
 
+    // 4b. IPO Timeline table (Open Date, Close Date, Basis of Allotment, Listing Date)
+    if (/Basis of Allotment|Tentative Allotment|Allotment Date/i.test(flatText)) {
+      for (const r of rows) {
+        const k = (r[0] ?? '').toLowerCase();
+        const v = (r[1] ?? '').replace(/\s+T$/i, '').trim();
+        if (!v) continue;
+        if (k.includes('basis of allotment') || k.includes('allotment')) {
+          issueDetails.allotmentDate = v;
+        } else if (k.includes('open date')) {
+          issueDetails.openDate = v;
+        } else if (k.includes('close date')) {
+          issueDetails.closeDate = v;
+        } else if (k.includes('listing date') && (!issueDetails.listingDate || issueDetails.listingDate === 'TBA')) {
+          issueDetails.listingDate = v;
+        }
+      }
+      continue;
+    }
+
     // 5. Retail Lot table (Retail Min Amount)
     if (/Retail \(Min\)/i.test(flatText)) {
       const retailRow = rows.find((r) => /Retail \(Min\)/i.test(r[0] ?? ''));
@@ -613,14 +635,26 @@ function parseChittorgarhDetailHtml(
     }
   }
 
+  const sectorPeTxt = `${entry.name || ''} ${about || ''}`.toLowerCase();
+  const sectorBenchmarkPe =
+    /\b(ev|electric vehicle|defence|defense|aerospace|solar|renewable|green hydrogen|wind energy|battery|semiconductor|ems|electronics manufacturing|drone|data center|robotics|space tech|chip)\b/.test(sectorPeTxt) ? 38
+    : /\b(software|saas|it services|information technology|cloud|cyber|fintech|digital platform|e-commerce|ecommerce|artificial intelligence|analytics|infotech)\b/.test(sectorPeTxt) ? 34
+    : /\b(fmcg|retail|jewell|jewelry|hospitality|hotel|qsr|restaurant|food|beverage|consumer|lifestyle|beauty|footwear|luxury|wellness)\b/.test(sectorPeTxt) ? 36
+    : /\b(pharma|healthcare|hospital|diagnostic|biotech|lifescience|medical|formulation|specialty chemical|chemical|agrochem)\b/.test(sectorPeTxt) ? 28
+    : /\b(bank|nbfc|housing finance|microfinance|finserv|finance|insurance|broking|amc|asset management|capital market|leasing)\b/.test(sectorPeTxt) ? 16
+    : /\b(steel|metal|mining|aluminium|aluminum|copper|iron|cement|infra|construction|epc|realty|real estate|highway|bridge|shipping|port)\b/.test(sectorPeTxt) ? 18
+    : /\b(textile|garment|apparel|yarn|fabric|cotton|paper|packaging|sugar|agro|dairy|fertilizer|logistics|transport|freight|warehousing|printing)\b/.test(sectorPeTxt) ? 20
+    : /\b(auto|automotive|tyre|power|energy|oil|gas|petroleum|cable|wire|pump|bearing|engineering|machinery|industrial|manufacturing|plastic|polymer|pipe|ceramic|tile)\b/.test(sectorPeTxt) ? 22
+    : 25;
+
   const effectivePe = kpis.prePe ?? kpis.postPe;
   if (effectivePe !== null && effectivePe > 0) {
-    if (effectivePe <= 22) {
+    if (effectivePe <= sectorBenchmarkPe * 0.92) {
       bizScore += 0.5;
-      businessReasons.push(`P/E valuation (${effectivePe}x) reasonable lag raha hai.`);
-    } else if (effectivePe >= 45) {
+      businessReasons.push(`P/E valuation (${effectivePe}x vs Sector ~${sectorBenchmarkPe}x) reasonable lag raha hai.`);
+    } else if (effectivePe >= sectorBenchmarkPe * 1.55) {
       bizScore -= 0.9;
-      businessReasons.push(`P/E (${effectivePe}x) mehnga (expensive valuation) hai.`);
+      businessReasons.push(`P/E (${effectivePe}x vs Sector ~${sectorBenchmarkPe}x) mehnga (expensive valuation) hai.`);
     }
   }
 
@@ -663,9 +697,11 @@ function parseChittorgarhDetailHtml(
       if (qibSub >= 15) {
         demandScore = Math.min(9.6, demandScore + 0.8);
         demandReasons.push(`QIB (Bade Institutions) ne ${entry.subQib} bhara hai — smart money confidence strong hai.`);
-      } else if (qibSub >= 2) {
-        demandReasons.push(`QIB Institutional demand ${entry.subQib} hai.`);
-      } else if (qibSub < 1) {
+      } else if (qibSub >= 5) {
+        demandReasons.push(`QIB Institutional demand ${entry.subQib} — achha institutional interest hai.`);
+      } else if (qibSub >= 1) {
+        demandReasons.push(`QIB Institutional demand abhi ${entry.subQib} (5x se kam) hai.`);
+      } else {
         demandScore = Math.max(2.5, demandScore - 0.6);
         demandReasons.push(`QIB demand abhi ${entry.subQib} (1x se kam) hai.`);
       }
@@ -673,6 +709,11 @@ function parseChittorgarhDetailHtml(
     if (entry.applications) {
       demandReasons.push(`Total ${entry.applications} applications lag chuki hain.`);
     }
+  }
+
+  // Rule: Total Subscription < 10x OR QIB < 5x => Market Demand score must never exceed 6.5/10
+  if (totSub === null || totSub < 10 || qibSub === null || qibSub < 5) {
+    demandScore = Math.min(demandScore, 6.5);
   }
 
   demandScore = Number(demandScore.toFixed(1));

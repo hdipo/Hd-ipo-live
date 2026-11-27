@@ -3,7 +3,7 @@ let appSettings = (() => {
     const raw = JSON.parse(localStorage.getItem("hdAppSettings") || "{}");
     return {
       defaultCategory: ["all", "mainboard", "sme"].includes(raw.defaultCategory) ? raw.defaultCategory : "all",
-      defaultTab: ["live", "upcoming", "closed"].includes(raw.defaultTab) ? raw.defaultTab : "live",
+      defaultTab: ["live", "upcoming", "closed", "listed"].includes(raw.defaultTab) ? raw.defaultTab : "live",
       defaultRegistrar: typeof raw.defaultRegistrar === "string" && raw.defaultRegistrar.startsWith("https://")
         ? raw.defaultRegistrar
         : "https://in.mpms.mufg.com/Initial_Offer/public-issues.html",
@@ -115,14 +115,14 @@ function computeLiveDemandScore(ipo) {
   } else if (tot !== null) {
     if (tot >= 30) d = 9.0;
     else if (tot >= 10) d = 8.0;
-    else if (tot >= 3) d = 6.9;
-    else if (tot >= 1) d = 6.0;
+    else if (tot >= 3) d = 6.5;
+    else if (tot >= 1) d = 5.6;
     else if (tot > 0) d = (status === "live" || status === "open") ? 4.8 : 3.8;
     else d = (status === "live" || status === "open") ? 4.8 : 4.2;
   }
 
   if (qib >= 15) d += 0.8;
-  else if (qib >= 3) d += 0.4;
+  else if (qib >= 5) d += 0.4;
   else if (qib > 0 && qib < 1 && status !== "live" && status !== "open" && status !== "upcoming") d -= 0.5;
 
   if (gmpPct >= 25) d += 0.9;
@@ -136,13 +136,60 @@ function computeLiveDemandScore(ipo) {
     else if (listGain < -5) d -= 0.8;
   }
 
+  // Rule: Total Subscription < 10x OR QIB < 5x => Market Demand score must never exceed 6.5/10
+  if (tot === null || tot < 10 || qib < 5) {
+    d = Math.min(d, 6.5);
+  }
+
   return Math.min(9.6, Math.max(2.5, +d.toFixed(1)));
+}
+
+// SECTOR-WISE REALISTIC INDIAN MARKET BENCHMARK P/E (Fallback when RHP Peer P/E is not explicitly provided)
+function getSectorBenchmarkPe(ipo) {
+  const txt = [
+    ipo && ipo.name,
+    ipo && ipo.sector,
+    ipo && ipo.industry,
+    ipo && ipo.business && ipo.business.about
+  ].filter(Boolean).join(" ").toLowerCase();
+
+  if (!txt) return 25;
+  if (/\b(ev|electric vehicle|defence|defense|aerospace|solar|renewable|green hydrogen|wind energy|battery|semiconductor|ems|electronics manufacturing|drone|data center|robotics|space tech|chip)\b/.test(txt)) return 38;
+  if (/\b(software|saas|it services|information technology|cloud|cyber|fintech|digital platform|e-commerce|ecommerce|artificial intelligence|analytics|infotech)\b/.test(txt)) return 34;
+  if (/\b(fmcg|retail|jewell|jewelry|hospitality|hotel|qsr|restaurant|food|beverage|consumer|lifestyle|beauty|footwear|luxury|wellness)\b/.test(txt)) return 36;
+  if (/\b(pharma|healthcare|hospital|diagnostic|biotech|lifescience|medical|formulation|specialty chemical|chemical|agrochem)\b/.test(txt)) return 28;
+  if (/\b(bank|nbfc|housing finance|microfinance|finserv|finance|insurance|broking|amc|asset management|capital market|leasing)\b/.test(txt)) return 16;
+  if (/\b(steel|metal|mining|aluminium|aluminum|copper|iron|cement|infra|construction|epc|realty|real estate|highway|bridge|shipping|port)\b/.test(txt)) return 18;
+  if (/\b(textile|garment|apparel|yarn|fabric|cotton|paper|packaging|sugar|agro|dairy|fertilizer|logistics|transport|freight|warehousing|printing)\b/.test(txt)) return 20;
+  if (/\b(auto|automotive|tyre|power|energy|oil|gas|petroleum|cable|wire|pump|bearing|engineering|machinery|industrial|manufacturing|plastic|polymer|pipe|ceramic|tile)\b/.test(txt)) return 22;
+  return 25;
+}
+
+function addCalendarDaysIso(iso, days) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return "";
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+function computeAnchorLockInDates(allotmentIso, listingIso, raw30, raw90) {
+  const isRealVal = (v) => Boolean(v && !/listing\s*\+/i.test(String(v)) && !/^tba$/i.test(String(v).trim()));
+  const baseIso = allotmentIso || listingIso || "";
+  const calc30 = baseIso ? formatIsoDisplayShort(addCalendarDaysIso(baseIso, 30)) : "";
+  const calc90 = baseIso ? formatIsoDisplayShort(addCalendarDaysIso(baseIso, 90)) : "";
+  return {
+    lock30: isRealVal(raw30) ? String(raw30) : (calc30 || "TBA"),
+    lock90: isRealVal(raw90) ? String(raw90) : (calc90 || "TBA")
+  };
 }
 
 // AUTO-ANALYST ENGINE (Har IPO ka Real RHP Data + Market Demand Dekh Kar Consistent Score & Verdict Banata Hai)
 function runAutoAnalyst(ipo) {
   const pe = parseFloat(ipo.pe) || 0;
-  const indPe = parseFloat(ipo.industryPe) || 26;
+  const indPe = parseFloat(ipo.industryPe) || getSectorBenchmarkPe(ipo);
   const roe = parseFloat(ipo.roeVal) || 0;
   const ofsKnown = Boolean(ipo.ofsPctKnown || (ipo.freshIssue && ipo.freshIssue !== "Check RHP"));
   const ofs = parseFloat(ipo.ofsPercent) || 0;
@@ -160,14 +207,12 @@ function runAutoAnalyst(ipo) {
 
   const hasRealBidding = qib > 0 || (ipo.totalSubNum != null && Number(ipo.totalSubNum) > 0);
   const hasListingOrCmp = listGain != null || currGain != null;
+  const hasFinancialMetrics = Boolean((da && typeof da.businessScore === "number") || pe > 0 || roe > 0);
   const hasScoringData = Boolean(
-    (da && typeof da.businessScore === "number") ||
-    pe > 0 ||
-    roe > 0 ||
+    hasFinancialMetrics ||
     hasRealBidding ||
-    gmpPct !== 0 ||
     hasListingOrCmp ||
-    (ofsKnown && (ipo.status !== "upcoming" || Boolean(ipo.openIso)))
+    (price > 0 && (gmpPct !== 0 || (ofsKnown && (ipo.status !== "upcoming" || Boolean(ipo.openIso)))))
   );
 
   // Pre-RHP / unpriced upcoming IPOs: never show a fake default 5.4/10 score!
@@ -208,15 +253,82 @@ function runAutoAnalyst(ipo) {
     return ipo;
   }
 
+  const totSubNum = ipo.totalSubNum != null && Number.isFinite(Number(ipo.totalSubNum)) ? Number(ipo.totalSubNum) : null;
+  const formatSubX = (val) => `${Number(Number(val).toFixed(2))}x`;
+  const qibDisplay = qib > 0 ? formatSubX(qib) : "0x";
+  const totDisplay = totSubNum != null ? formatSubX(totSubNum) : null;
+  if (ipo.subscription && qib > 0) {
+    ipo.subscription.qib = qibDisplay;
+  }
+
   const liveDemand = computeLiveDemandScore(ipo);
 
   let bizScore;
   if (da && typeof da.businessScore === "number") {
     bizScore = da.businessScore;
-    // Keep deepAnalysis demandScore synchronized with the freshest live Sub/GMP
-    if (hasRealBidding || gmpPct !== 0) {
+    // Keep deepAnalysis demandScore, demandReasons, and verdict strictly synchronized with live QIB & Total Sub
+    if (hasRealBidding || gmpPct !== 0 || totSubNum === null || totSubNum < 10 || qib < 5) {
       da.demandScore = liveDemand;
-      da.demandLabel = liveDemand >= 7.5 ? "High Market Demand" : (liveDemand >= 5.5 ? "Moderate Demand" : "Low Demand");
+      if (totSubNum === null || totSubNum < 10 || qib < 5) {
+        da.demandScore = Math.min(da.demandScore, 6.5);
+      }
+      da.demandLabel =
+        (totSubNum === null && qib <= 0)
+          ? "Bidding Pending"
+          : (da.demandScore >= 7.5 ? "High Market Demand" : (da.demandScore >= 5.5 ? "Moderate Demand" : "Low Demand"));
+    }
+
+    // Rebuild Market Demand Check reasons from the EXACT same canonical QIB & Total Sub used in Post-Listing Strategy
+    const syncedDemandReasons = [];
+    if (totSubNum === null && qib <= 0) {
+      syncedDemandReasons.push("Bidding data abhi start nahi hua ya update ho raha hai (Day 2/3 QIB demand zaroor dekhein).");
+      syncedDemandReasons.push(`QIB Institutional demand abhi ${qibDisplay} hai.`);
+    } else {
+      if (totSubNum !== null) {
+        if (totSubNum >= 30) {
+          syncedDemandReasons.push(`Total subscription ${totDisplay} — market mein zabardast craze hai.`);
+        } else if (totSubNum >= 10) {
+          syncedDemandReasons.push(`Total subscription ${totDisplay} — strong investor interest.`);
+        } else if (totSubNum >= 3) {
+          syncedDemandReasons.push(`Total subscription ${totDisplay} — decent demand.`);
+        } else if (totSubNum >= 1) {
+          syncedDemandReasons.push(`Total subscription ${totDisplay} — normal/early demand.`);
+        } else {
+          syncedDemandReasons.push(`Total subscription abhi sirf ${totDisplay} hai — weak demand.`);
+        }
+      }
+      if (qib >= 15) {
+        syncedDemandReasons.push(`QIB (Bade Institutions) ne ${qibDisplay} bhara hai — smart money confidence strong hai.`);
+      } else if (qib >= 5) {
+        syncedDemandReasons.push(`QIB Institutional demand ${qibDisplay} — achha institutional interest hai.`);
+      } else if (qib >= 1) {
+        syncedDemandReasons.push(`QIB Institutional demand abhi ${qibDisplay} (5x se kam) hai.`);
+      } else {
+        syncedDemandReasons.push(`QIB demand abhi ${qibDisplay} (1x se kam) hai.`);
+      }
+      if (ipo.subscription && ipo.subscription.applications) {
+        syncedDemandReasons.push(`Total ${ipo.subscription.applications} applications lag chuki hain.`);
+      }
+    }
+    da.demandReasons = syncedDemandReasons.slice(0, 4);
+
+    // Keep verdict headline/type aligned with synchronized demandScore
+    if (bizScore >= 6.8 && da.demandScore >= 7.0) {
+      da.verdictType = "both_strong";
+      da.verdictHeadline = "💎 Kaam Bhi Strong Hai + Market Demand Bhi High!";
+      da.verdictSummary = "Company ke pichhle 3 saal ke financials mazboot hain aur bade investors (QIB/Market) ki demand bhi acchi hai. Listing gain aur medium-to-long term dono ke liye positive profile hai.";
+    } else if (bizScore >= 6.8 && da.demandScore < 7.0) {
+      da.verdictType = "business_strong";
+      da.verdictHeadline = "🏭 Company Ka Kaam Strong Hai (Market Demand Abhi Moderate/Early)";
+      da.verdictSummary = "Financials aur business model solid lag rahe hain, lekin market hype/subscription abhi moderate hai. Apply karne se pehle last day ke QIB numbers zaroor check karein; long-term quality achhi hai.";
+    } else if (bizScore < 6.8 && da.demandScore >= 7.0) {
+      da.verdictType = "demand_hype";
+      da.verdictHeadline = "🔥 Market Demand High Hai — Par Financials/Valuation Par Dhyan Dein";
+      da.verdictSummary = "Is IPO mein market craze aur subscription strong hai, par company ke fundamentals (ya valuation/debt) average/risky hain. Aise IPO sirf short-term listing gain + tight Stop Loss ke liye dekhe jaate hain.";
+    } else {
+      da.verdictType = "weak";
+      da.verdictHeadline = "⚠️ Financials Bhi Average/Weak + Market Demand Bhi Kam";
+      da.verdictSummary = "Na toh pichhle saalon ke financials mein strong strength dikh rahi hai aur na hi market demand tez hai. Jab tak Day-3 par strong QIB demand na aaye, risk zyada hai.";
     }
   } else {
     let est = 5.4;
@@ -282,16 +394,33 @@ function runAutoAnalyst(ipo) {
     minus.push(`${ofs}% OFS — purane investors apna hissa bech kar nikal rahe hain`);
   }
 
-  if (qib >= 10) plus.push(`Strong QIB Institutional Demand (${qib}x)`);
-  else if (ipo.status !== "upcoming" && qib > 0 && qib < 2) minus.push(`QIB Institutional Demand abhi kam (${qib}x) hai`);
+  if (qib >= 10) plus.push(`Strong QIB Institutional Demand (${qibDisplay})`);
+  else if (ipo.status !== "upcoming" && qib > 0 && qib < 2) minus.push(`QIB Institutional Demand abhi kam (${qibDisplay}) hai`);
 
   if (ipo.category === "sme") minus.push("SME IPO mein liquidity risk aur bada lot size hota hai");
   if (!plus.length) plus.push("Official NSE/BSE/SEBI feed se verified data");
   if (!minus.length) minus.push("Listing aur market mood ke hisab se disciplined SL rakhein");
 
-  const refPrice = price > 0 ? price : 100;
-  const fairVal = pe > 0 ? Math.round(refPrice * Math.min(1.6, Math.max(0.85, indPe / pe))) : Math.round(refPrice * 1.15);
-  const slPrice = Math.round(refPrice * (qib >= 15 ? 0.94 : 0.92));
+  const hasValidPrice = price > 0;
+  const slPrice = hasValidPrice
+    ? (() => {
+        const rawSl = Math.round(price * (qib >= 15 ? 0.94 : 0.92));
+        return rawSl < price ? Math.max(1, rawSl) : Math.max(1, price - 1);
+      })()
+    : 0;
+  const target1Price = hasValidPrice
+    ? (() => {
+        const rawFairVal = pe > 0 ? Math.round(price * Math.min(1.6, indPe / pe)) : Math.round(price * 1.15);
+        const minTarget1 = Math.max(Math.ceil(price * 1.12), slPrice + 1);
+        return Math.max(rawFairVal, minTarget1);
+      })()
+    : 0;
+  const target2Price = hasValidPrice
+    ? Math.max(
+        Math.round(target1Price * (qib >= 15 ? 1.18 : 1.15)),
+        Math.ceil(target1Price * 1.15)
+      )
+    : 0;
 
   ipo.score = score;
   ipo.verdict = verdict;
@@ -299,30 +428,145 @@ function runAutoAnalyst(ipo) {
   ipo.minusPoints = minus.slice(0, 6);
   ipo.listingGain = listGain != null ? `Listed: ${listGain > 0 ? '+' : ''}${listGain.toFixed(1)}%`
                   : (gmpPct > 0 ? `Est. ${gmpPct}%` : (qib >= 15 ? "Strong Demand" : "Track Day-3 QIB"));
-  ipo.shortTerm = score >= 7.0 ? "Hold 20-45 Days" : (da && da.verdictType === "demand_hype" ? "Listing Gain Book Karein" : "Book on Listing / Wait");
-  ipo.longTerm = (da ? (da.businessScore >= 7.0 ? "Strong Business Hold" : da.businessScore >= 5.5 ? "Track Qtr Results" : "Avoid Long Term")
-                     : ((pe > 0 && pe < indPe && roe >= 15) ? "Good Fundamental Hold" : "Track Qtr Results"));
+
+  const mq = ipo.marketQuote && ipo.marketQuote.found && ipo.marketQuote.open > 0 && ipo.marketQuote.close > 0 ? ipo.marketQuote : null;
+  if (mq) {
+    const mqRef = mq.vwap > 0 ? mq.vwap : mq.open;
+    if (mq.close > mq.open && mq.close >= mqRef) ipo.shortTerm = "Momentum Hold (Trail SL)";
+    else if (mq.close < mq.open && mq.close < mqRef) ipo.shortTerm = "Weak Close — Strict SL / Exit";
+    else ipo.shortTerm = "Track VWAP & Day Low SL";
+  } else if (ipo.status === "upcoming" && !hasRealBidding) {
+    ipo.shortTerm = hasFinancialMetrics
+      ? (score >= 7.0 ? "Track Day-3 QIB (Strong RHP)" : "Wait for Day-3 QIB")
+      : "Track Day-3 QIB & RHP";
+  } else if (da && da.verdictType === "demand_hype") {
+    ipo.shortTerm = "Listing Gain Book Karein";
+  } else if (qib >= 15 && score >= 7.0) {
+    ipo.shortTerm = "Hold 15-45 Days (QIB Strong)";
+  } else if (score >= 7.0) {
+    ipo.shortTerm = "Listing Gain / Short Hold";
+  } else if (verdict.includes("AVOID")) {
+    ipo.shortTerm = "Avoid / Exit on Listing";
+  } else {
+    ipo.shortTerm = "Book on Listing / Wait";
+  }
+
+  ipo.longTerm = !hasFinancialMetrics
+    ? "RHP Financials Pending"
+    : (da
+      ? (da.businessScore >= 7.0 ? "Strong Business Hold" : da.businessScore >= 5.5 ? "Track Qtr Results" : "Avoid Long Term")
+      : ((pe > 0 && pe < indPe && roe >= 15) ? "Good Fundamental Hold" : (pe > indPe * 1.4 ? "Expensive — Track Qtr Results" : "Track Qtr Results")));
 
   if (da && da.verdictSummary) {
     ipo.simpleSummary = `${da.verdictHeadline} — ${da.verdictSummary}`;
   } else {
-    ipo.simpleSummary = `Auto-Analysis: ${price > 0 ? `Issue Price ₹${price}, ` : ""}QIB ${qib}x, OFS ${ofs}%${pe > 0 ? `, P/E ${pe}x` : ""}. ${score >= 7 ? "Demand aur fundamentals achhe hain." : "Apply ya hold karne se pehle QIB demand aur valuation zaroor dekhein."}`;
+    ipo.simpleSummary = `Auto-Analysis: ${price > 0 ? `Issue Price ₹${price}, ` : ""}QIB ${qibDisplay}, OFS ${ofs}%${pe > 0 ? `, P/E ${pe}x (Sector ~${indPe}x)` : ""}. ${score >= 7 ? "Demand aur fundamentals achhe hain." : "Apply ya hold karne se pehle QIB demand aur valuation zaroor dekhein."}`;
   }
 
   ipo.postListing = {
-    holdingDays: verdict.includes("AVOID")
-      ? "0 Days (Weak Fundamentals/Demand — Exit)"
-      : (da && da.verdictType === "demand_hype")
-        ? "1–3 Days (Sirf Hype Demand — Listing Gain Book Karein)"
-        : (qib >= 15 || (da && da.businessScore >= 7.2))
-          ? "30–60 Days (Anchor Lock-in se pehle review)"
-          : "1–5 Days (Momentum Hold)",
-    target1: `₹${fairVal} (Fair Value Estimate)`,
-    target2: `₹${Math.round(fairVal * (qib >= 15 ? 1.12 : 1.05))} (QIB Momentum Target)`,
-    stopLoss: `₹${slPrice} (Issue / Institutional Support)`,
-    logic: `Yeh Target (₹${fairVal}) aur SL (₹${slPrice}) fixed 10%/5% par nahi, balki RHP P/E (${pe || 'N/A'}x), ROE (${roe ? roe + '%' : 'N/A'}), QIB (${qib}x), aur OFS (${ofs}%) ke hisab se nikala gaya hai.`
+    holdingDays: !hasValidPrice
+      ? "Price Band announce hone ka wait karein"
+      : verdict.includes("AVOID")
+        ? "0 Days (Weak Fundamentals/Demand — Exit)"
+        : (da && da.verdictType === "demand_hype")
+          ? "1–3 Days (Sirf Hype Demand — Listing Gain Book Karein)"
+          : (qib >= 15 || (da && da.businessScore >= 7.2))
+            ? "30–60 Days (Anchor Lock-in se pehle review)"
+            : "1–5 Days (Momentum Hold)",
+    target1: hasValidPrice ? `₹${target1Price} (Fair Value Estimate)` : "Price Band Aane Par",
+    target2: hasValidPrice ? `₹${target2Price} (QIB Momentum Target)` : "Price Band Aane Par",
+    stopLoss: hasValidPrice ? `₹${slPrice} (Issue / Institutional Support)` : "Price Band Aane Par",
+    logic: hasValidPrice
+      ? `Yeh Target (₹${target1Price} / ₹${target2Price}) aur SL (₹${slPrice}) RHP P/E (${pe || 'N/A'}x vs Sector ~${indPe}x), ROE (${roe ? roe + '%' : 'N/A'}), QIB (${qibDisplay}), aur OFS (${ofs}%) ke hisab se nikala gaya hai.`
+      : "Official Price Band announce hote hi accurate Target aur Stop Loss calculate honge."
   };
   return ipo;
+}
+
+function classifyIpoSectorTrend(ipo) {
+  const primaryText = [ipo && ipo.name, ipo && ipo.sector, ipo && ipo.industry]
+    .filter(Boolean)
+    .join(" ");
+  const detailText = [
+    ipo && ipo.business && ipo.business.about,
+    ipo && ipo.business && Array.isArray(ipo.business.strengths) ? ipo.business.strengths.join(" ") : ""
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const fullText = `${primaryText} ${detailText}`;
+
+  const sunriseRules = [
+    {
+      label: "EV & Battery Tech",
+      re: /\b(ev|evs|electric\s+vehicle|electric\s+mobility|e-mobility|e-scooter|e-bike|e-rickshaw|lithium(?:-ion)?|battery\s+pack|battery\s+cell|charging\s+station|ev\s+charg\w*|powertrain)\b/i
+    },
+    {
+      label: "Defence & Aerospace",
+      re: /\b(defen[cs]e|aerospace|missile|radar|drone|uav|unmanned|avionics|munition|naval|military|space\s+tech|satellite)\b/i
+    },
+    {
+      label: "Solar & Renewable Energy",
+      re: /\b(solar|photovoltaic|pv\s+module|pv\s+cell|renewable\s+energy|green\s+energy|wind\s+energy|wind\s+turbine|green\s+hydrogen|clean\s+energy|hydro\s+power|bess|energy\s+storage)\b/i
+    },
+    {
+      label: "Electronics & Semiconductors",
+      re: /\b(semiconductor|ems|electronics\s+manufacturing|printed\s+circuit|pcb|pcba|chip\s+design|vlsi|embedded\s+system|smart\s+meter|electronic\s+component|consumer\s+electronics|optoelectronics|microelectronics|electronics)\b/i
+    },
+    {
+      label: "AI, Cloud & Digital Tech",
+      re: /\b(artificial\s+intelligence|machine\s+learning|generative\s+ai|data\s+cent(?:er|re)|cloud\s+computing|saas|cybersecurity|cyber\s+security|fintech|healthtech|edtech|deeptech|robotics|iot|internet\s+of\s+things)\b/i
+    },
+    {
+      label: "High-Growth Precision & New-Age Tech",
+      re: /\b(railway\s+signalling|metro\s+rail|high-speed\s+rail|precision\s+(?:tech|engineering|component)|medical\s+device|biotech|biotechnology|genomics|specialty\s+chemical|fluorochemical|5g|optical\s+fib(?:er|re))\b/i
+    }
+  ];
+
+  // Check company name / sector first for highest precision, then full business description
+  for (const rule of sunriseRules) {
+    if (rule.re.test(primaryText)) {
+      return {
+        isSunrise: true,
+        icon: "🟢",
+        text: `Sector Trend: Sunrise Sector (${rule.label}) — yeh company tezi se badhne wale high-growth sector mein kaam karti hai`
+      };
+    }
+  }
+  for (const rule of sunriseRules) {
+    if (rule.re.test(detailText)) {
+      return {
+        isSunrise: true,
+        icon: "🟢",
+        text: `Sector Trend: Sunrise Sector (${rule.label}) — yeh company tezi se badhne wale high-growth sector mein kaam karti hai`
+      };
+    }
+  }
+
+  const traditionalRules = [
+    { label: "Banking & Finance", re: /\b(bank|nbfc|microfinance|housing\s+finance|financial\s+services|broking|insurance|capital\s+markets|finance)\b/i },
+    { label: "Textiles & Apparel", re: /\b(textile|garment|apparel|spinning|weaving|yarn|fabric|cotton|fashion|footwear|leather)\b/i },
+    { label: "Real Estate & Construction", re: /\b(real\s+estate|realty|construction|infrastructure|highway|road|epc|cement|ceramic|tiles|marble|granite|plywood|laminate)\b/i },
+    { label: "Metals & Industrial", re: /\b(steel|iron|metal|aluminium|aluminum|copper|brass|forging|casting|wire|pipe|tubes|mining|alloy|foundry)\b/i },
+    { label: "Consumer, Retail & Agro", re: /\b(fmcg|food|beverage|agro|agri|dairy|spices|flour|rice|sugar|edible\s+oil|retail|mart|supermarket|jewell?ery|gold|diamond|hotel|hospitality|restaurant)\b/i },
+    { label: "Pharma, Healthcare & Chemicals", re: /\b(pharma|pharmaceutical|hospital|healthcare|diagnostic|chemical|polymer|plastic|packaging|paper|printing)\b/i },
+    { label: "Auto, Logistics & Trading", re: /\b(auto\s+component|automobile|tyre|logistics|transport|shipping|warehouse|trading|machinery|engineering|pump|valve|cable|transformer|power)\b/i }
+  ];
+
+  for (const rule of traditionalRules) {
+    if (rule.re.test(fullText)) {
+      return {
+        isSunrise: false,
+        icon: "🟡",
+        text: `Sector Trend: Traditional Sector (${rule.label}) — yeh purane aur established sector mein kaam karti hai, jahan growth steady rehti hai`
+      };
+    }
+  }
+
+  return {
+    isSunrise: false,
+    icon: "🟡",
+    text: "Sector Trend: Traditional Sector — yeh purane / conventional business sector mein aati hai (EV, Defence, Electronics ya Solar jaise Sunrise sector mein nahi)"
+  };
 }
 
 function parseUpperBandPrice(bandStr) {
@@ -375,6 +619,192 @@ function formatOfferDateDisplay(openIso, closeIso, fallbackDates) {
   return fallbackDates || "TBA";
 }
 
+function parseLooseDateToIso(raw, fallbackYear) {
+  if (!raw) return "";
+  const s = String(raw).replace(/\s+T$/i, "").replace(/\(.*?\)/g, "").trim();
+  if (!s || /^(tba|n\/a|-|—|check|expected)/i.test(s)) return "";
+  const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const monthsMap = {
+    jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06",
+    jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12"
+  };
+  const yr = String(fallbackYear || new Date().getFullYear());
+  // "26 Nov 2026" or "26-Nov-2026" or "26 Nov"
+  let m = s.match(/^(\d{1,2})[\s\-/]+([A-Za-z]{3})[a-z]*[\s,\-/]*(\d{4})?/);
+  if (m) {
+    const mon = monthsMap[m[2].toLowerCase()];
+    if (mon) return `${m[3] || yr}-${mon}-${String(parseInt(m[1], 10)).padStart(2, "0")}`;
+  }
+  // "Nov 26, 2026" or "Nov 26"
+  m = s.match(/^([A-Za-z]{3})[a-z]*[\s\-]+(\d{1,2})(?:st|nd|rd|th)?(?:[\s,]+(\d{4}))?/);
+  if (m) {
+    const mon = monthsMap[m[1].toLowerCase()];
+    if (mon) return `${m[3] || yr}-${mon}-${String(parseInt(m[2], 10)).padStart(2, "0")}`;
+  }
+  return "";
+}
+
+function addWorkingDaysIso(iso, workDays) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return "";
+  const dt = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return "";
+  let left = Math.max(0, Number(workDays) || 0);
+  while (left > 0) {
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    const day = dt.getUTCDay();
+    if (day !== 0 && day !== 6) left -= 1;
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+function prevWorkingDayIso(iso, workDays) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return "";
+  const dt = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return "";
+  let left = Math.max(0, Number(workDays) || 0);
+  while (left > 0) {
+    dt.setUTCDate(dt.getUTCDate() - 1);
+    const day = dt.getUTCDay();
+    if (day !== 0 && day !== 6) left -= 1;
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+function formatTimelineShortDate(iso, rawFallback) {
+  if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+    const p = formatIsoShortMonthDay(iso);
+    if (p && typeof p === "object") return `${p.day} ${p.mon}`;
+  }
+  if (rawFallback && !/^(tba|n\/a|-|—|check)/i.test(String(rawFallback).trim())) {
+    const cleaned = String(rawFallback).trim();
+    const parsed = parseLooseDateToIso(cleaned);
+    if (parsed) {
+      const p = formatIsoShortMonthDay(parsed);
+      if (p && typeof p === "object") return `${p.day} ${p.mon}`;
+    }
+    return cleaned.slice(0, 11);
+  }
+  return "TBA";
+}
+
+function getIpoLifecycleInfo(ipo, todayIsoArg) {
+  const todayIso = todayIsoArg || getTodayIstIso();
+  const refYear = parseInt(todayIso.slice(0, 4), 10);
+
+  let openIso = parseLooseDateToIso(ipo.openIso, refYear);
+  let closeIso = parseLooseDateToIso(ipo.closeIso, refYear);
+
+  // Fallback parse from ipo.dates string (e.g. "21 Nov - 25 Nov" or "2026-11-21 to 2026-11-25")
+  if ((!openIso || !closeIso) && ipo.dates && /(?:\s+to\s+|\s*[-–]\s*)/i.test(String(ipo.dates))) {
+    const parts = String(ipo.dates).split(/\s+to\s+|\s*[-–]\s*/i);
+    if (!openIso && parts[0]) openIso = parseLooseDateToIso(parts[0], refYear);
+    if (!closeIso && parts[1]) closeIso = parseLooseDateToIso(parts[1], refYear);
+  }
+
+  let listingIso = parseLooseDateToIso(ipo.listingIso || ipo.listingDate, closeIso ? parseInt(closeIso.slice(0, 4), 10) : refYear);
+  let allotmentIso = parseLooseDateToIso(ipo.allotmentIso || ipo.allotmentDate, closeIso ? parseInt(closeIso.slice(0, 4), 10) : refYear);
+
+  // SEBI T+3 schedule fallback when closeIso is known
+  if (!listingIso && closeIso) {
+    listingIso = addWorkingDaysIso(closeIso, 3);
+  }
+  if (!allotmentIso && closeIso) {
+    let estAllot = addWorkingDaysIso(closeIso, 1);
+    if (listingIso && estAllot >= listingIso) {
+      const prev = prevWorkingDayIso(listingIso, 1);
+      if (prev > closeIso) estAllot = prev;
+    }
+    allotmentIso = estAllot;
+  }
+
+  const hasListedMarketPrice = Number(ipo.listPrice) > 0 || Number(ipo.currPrice) > 0;
+  const rawStatus = String(ipo.status || "").toLowerCase();
+
+  let stage = "listed";
+  if (hasListedMarketPrice || (listingIso && todayIso >= listingIso)) {
+    stage = "listed";
+  } else if (openIso && closeIso && openIso <= todayIso && todayIso <= closeIso) {
+    stage = "live";
+  } else if (openIso && !closeIso && openIso === todayIso) {
+    stage = "live";
+  } else if (openIso && todayIso < openIso) {
+    stage = "upcoming";
+  } else if (closeIso && todayIso > closeIso) {
+    if (allotmentIso && todayIso >= allotmentIso) {
+      stage = "allotted";
+    } else {
+      stage = "closed_awaiting";
+    }
+  } else if (rawStatus === "live" || rawStatus === "open") {
+    stage = "live";
+  } else if (rawStatus === "upcoming") {
+    stage = "upcoming";
+  } else {
+    stage = "listed";
+  }
+
+  const stageMeta = {
+    live: { label: "Live / Open", badgeClass: "stage-live" },
+    closed_awaiting: { label: "Closed (Allotment Awaiting)", badgeClass: "stage-closed" },
+    allotted: { label: "Allotted (Listing Awaiting)", badgeClass: "stage-allotted" },
+    listed: { label: "Listed", badgeClass: "stage-listed" },
+    upcoming: { label: "Upcoming", badgeClass: "stage-upcoming" }
+  };
+  const meta = stageMeta[stage] || stageMeta.listed;
+
+  const openDone = stage !== "upcoming";
+  const closeDone = stage === "closed_awaiting" || stage === "allotted" || stage === "listed";
+  const allotDone = stage === "allotted" || stage === "listed";
+  const listDone = stage === "listed";
+
+  const steps = [
+    { key: "open", label: "Offer Open", date: formatTimelineShortDate(openIso), done: openDone, current: stage === "upcoming" },
+    { key: "close", label: "Offer Close", date: formatTimelineShortDate(closeIso), done: closeDone, current: stage === "live" },
+    { key: "allotment", label: "Allotment", date: formatTimelineShortDate(allotmentIso, ipo.allotmentDate), done: allotDone, current: stage === "closed_awaiting" },
+    { key: "listing", label: "Listing", date: formatTimelineShortDate(listingIso, ipo.listingDate), done: listDone, current: stage === "allotted" }
+  ];
+
+  return {
+    stage,
+    label: meta.label,
+    badgeClass: meta.badgeClass,
+    dates: { openIso, closeIso, allotmentIso, listingIso },
+    steps
+  };
+}
+
+function buildStageBadgeHtml(lc) {
+  if (!lc) return "";
+  const dot = lc.stage === "live" ? `<span class="stage-dot-live"></span>` : "";
+  return `<span class="stage-badge ${lc.badgeClass}">${dot}${escapeHtml(lc.label)}</span>`;
+}
+
+function buildIpoTimelineStrip(ipo, todayIsoArg) {
+  const lc = getIpoLifecycleInfo(ipo, todayIsoArg);
+  const stepsHtml = lc.steps.map((s) => {
+    const cls = s.done ? "done" : (s.current ? "current" : "");
+    const dotContent = s.done ? "✓" : "•";
+    return `
+      <div class="ipo-tl-step ${cls}">
+        <div class="ipo-tl-dot">${dotContent}</div>
+        <div class="ipo-tl-label">${escapeHtml(s.label)}</div>
+        <div class="ipo-tl-date">${escapeHtml(s.date)}</div>
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="ipo-timeline-card">
+      <div class="ipo-tl-head">
+        <span class="ipo-tl-title">📅 IPO Date Timeline</span>
+        ${buildStageBadgeHtml(lc)}
+      </div>
+      <div class="ipo-tl-track">${stepsHtml}</div>
+    </div>
+  `;
+}
+
 function formatOfferPriceClean(priceBand, issuePrice) {
   if (!priceBand) return issuePrice ? String(issuePrice) : "TBA";
   const cleaned = String(priceBand)
@@ -425,16 +855,21 @@ function mapOfficialRecord(item, subObj, metaObj) {
   const rawBand = item.band || metaObj?.priceBand || "";
   const issuePrice = Number(
     item.price || item.issue_price || item.price_high || item.upper_price || item.price_band_high || metaObj?.issuePriceNum || parseUpperBandPrice(rawBand) || 0
-  ) || 100;
+  ) || 0;
   const lowPrice = Number(item.price_low || item.lower_price || item.price_band_low || 0);
   const priceBand = rawBand
     ? (String(rawBand).startsWith("₹") || String(rawBand).toLowerCase().startsWith("rs") ? String(rawBand) : `₹${rawBand}`)
-    : (lowPrice && lowPrice !== issuePrice ? `₹${lowPrice} - ₹${issuePrice}` : `₹${issuePrice}`);
+    : (issuePrice > 0
+      ? (lowPrice && lowPrice !== issuePrice ? `₹${lowPrice} - ₹${issuePrice}` : `₹${issuePrice}`)
+      : "TBA");
   const lotSize = Number(item.lot_size || item.market_lot || metaObj?.lotSize || 0);
-  const minInvest = lotSize > 1 ? `₹${Math.round(issuePrice * lotSize).toLocaleString("en-IN")}` : "Check Lot";
+  const minInvest = (lotSize > 1 && issuePrice > 0)
+    ? `₹${Math.round(issuePrice * lotSize).toLocaleString("en-IN")}`
+    : (issuePrice > 0 ? "Check Lot" : "TBA");
 
   let openD = cleanIsoDate(item.open || item.open_date || item.opens || item.bidding_start) || cleanIsoDate(metaObj?.openIso);
   let closeD = cleanIsoDate(item.close || item.close_date || item.closes || item.bidding_end) || cleanIsoDate(metaObj?.closeIso);
+  const allotmentIso = cleanIsoDate(item.allotment || item.allotment_date || item.boa_date) || cleanIsoDate(metaObj?.allotmentIso);
   const listingIso = cleanIsoDate(item.listing || item.listing_date || item.listed_on) || cleanIsoDate(metaObj?.listingIso);
   const listingD = listingIso || item.listing || item.listing_date || item.listed_on || "TBA";
 
@@ -553,6 +988,8 @@ function mapOfficialRecord(item, subObj, metaObj) {
     category, status, dates, offerDateDisplay,
     openIso: openD,
     closeIso: closeD,
+    allotmentIso,
+    listingIso,
     listingDate: listingD,
     openSort: openD || listingIso || (item.year ? `${item.year}-01-01` : "1999-01-01"),
     closeSort: closeD || listingIso || openD || (item.year ? `${item.year}-01-01` : "1999-01-01"),
@@ -565,7 +1002,9 @@ function mapOfficialRecord(item, subObj, metaObj) {
     sebiApprovalDate: metaObj?.sebiApprovalDate || "",
     drhpDate: metaObj?.drhpDate || "",
     shareholderParent: metaObj?.shareholderParent || "",
-    gmp, gmpPercent, listPrice, listingGainPct, currPrice, currGainPct, actualListingGain,
+    gmp, gmpPercent, listPrice, listingGainPct,
+    listingClosePrice: Number(metaObj?.listingClosePrice || item.listing_close || 0),
+    currPrice, currGainPct, actualListingGain,
     subscription: {
       total: totSub != null ? Number(totSub).toFixed(2) + "x" : (status === "upcoming" ? "0.0x" : "View"),
       qib: qibSub ? qibSub.toFixed(2) + "x" : (metaObj?.subQib || "-"),
@@ -574,10 +1013,11 @@ function mapOfficialRecord(item, subObj, metaObj) {
       asOn: metaObj?.subAsOn || ""
     },
     qibSub,
+    niiSub,
     totalSubNum: totSub != null ? Number(totSub) : null,
     registrar: item.registrar || item.rta || "NSE / BSE",
     pe: Number(item.pe || item.pe_ratio || metaObj?.pe || 0),
-    industryPe: Number(item.industry_pe || 26),
+    industryPe: Number(item.industry_pe || 0),
     roeVal: Number(item.roe || item.ronw || 0),
     financials: item.financials || [{ year: "Latest", revenue: "Tap to Load RHP", profit: "-", netWorth: "-" }],
     fundamentals: {
@@ -585,13 +1025,16 @@ function mapOfficialRecord(item, subObj, metaObj) {
       roe: item.roe ? `${item.roe}%` : "Tap to Load RHP",
       debtToEquity: item.debt_to_equity || "Check RHP"
     },
-    smartMoney: {
-      fiiAllocation: qibSub ? `QIB ${qibSub.toFixed(2)}x` : "Exchange Book",
-      anchorInvestors: item.anchor_amount ? `Anchor ₹${item.anchor_amount} Cr` : (item.anchor_pct ? `Anchor ${item.anchor_pct}%` : "Check RHP"),
-      anchorLockIn30: item.lock_in_30 || "Listing + 30 Days",
-      anchorLockIn90: item.lock_in_90 || "Listing + 90 Days",
-      marketMood: "Live Market"
-    }
+    smartMoney: (() => {
+      const locks = computeAnchorLockInDates(allotmentIso, listingIso, item.lock_in_30, item.lock_in_90);
+      return {
+        fiiAllocation: qibSub ? `QIB ${qibSub.toFixed(2)}x` : "Exchange Book",
+        anchorInvestors: item.anchor_amount ? `Anchor ₹${item.anchor_amount} Cr` : (item.anchor_pct ? `Anchor ${item.anchor_pct}%` : "Check RHP"),
+        anchorLockIn30: locks.lock30,
+        anchorLockIn90: locks.lock90,
+        marketMood: "Live Market"
+      };
+    })()
   };
   return runAutoAnalyst(mapped);
 }
@@ -608,6 +1051,60 @@ const isNativeApkRuntime =
 window.__hdNativeCbs = window.__hdNativeCbs || {};
 let __hdNativeSeq = 1;
 
+function decodeUtf8Base64(b64) {
+  if (!b64) return "";
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (typeof TextDecoder === "function") {
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+    return decodeURIComponent(escape(bin));
+  } catch (_) {
+    try { return atob(b64); } catch (__) { return ""; }
+  }
+}
+
+// Primary chunked UTF-8 bridge callback (handles 1.3MB+ live feeds with zero Binder 1MB limit!)
+window.__hdNativeDone = function (cbId, status, totalLen) {
+  const cb = window.__hdNativeCbs[cbId];
+  let body = "";
+  try {
+    if (status >= 200 && status < 400 && totalLen > 0 && window.HdAndroid && typeof window.HdAndroid.readFetchChunk === "function") {
+      const chunks = [];
+      const CHUNK = 180000;
+      for (let off = 0; off < totalLen; off += CHUNK) {
+        const part = window.HdAndroid.readFetchChunk(cbId, off, CHUNK);
+        if (typeof part === "string" && part.length > 0) chunks.push(part);
+        else break;
+      }
+      body = chunks.join("");
+    }
+  } catch (_) {
+    body = "";
+  } finally {
+    try {
+      if (window.HdAndroid && typeof window.HdAndroid.releaseFetch === "function") {
+        window.HdAndroid.releaseFetch(cbId);
+      }
+    } catch (_) {}
+  }
+  if (typeof cb === "function") {
+    cb(status >= 200 && status < 400 && body.length > 0, body);
+  }
+};
+
+// Backwards-compatible Base64 callback
+window.__hdNativeResolve = function (cbId, status, bodyB64) {
+  const cb = window.__hdNativeCbs[cbId];
+  if (typeof cb === "function") {
+    const ok = status >= 200 && status < 400;
+    const text = ok ? decodeUtf8Base64(bodyB64) : "";
+    cb(ok && text.length > 0, text);
+  }
+};
+
 function hdFetchText(url, referer = "") {
   if (window.HdAndroid && typeof window.HdAndroid.fetchUrlAsync === "function") {
     return new Promise((resolve) => {
@@ -615,7 +1112,7 @@ function hdFetchText(url, referer = "") {
       const timer = setTimeout(() => {
         delete window.__hdNativeCbs[cbId];
         resolve({ ok: false, text: async () => "", json: async () => { throw new Error("timeout"); } });
-      }, 16000);
+      }, 24000);
       window.__hdNativeCbs[cbId] = (ok, bodyText) => {
         clearTimeout(timer);
         delete window.__hdNativeCbs[cbId];
@@ -721,7 +1218,37 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
 
     const preserveLoadedRhp = (mapped) => {
       const prev = prevById.get(String(mapped.id));
-      if (prev && prev.financialsLoaded) {
+      if (!prev) return mapped;
+      let changed = false;
+      if (prev.marketQuote && prev.marketQuote.found) {
+        mapped.marketQuote = prev.marketQuote;
+        mapped.marketQuoteLoaded = true;
+        if (prev.marketQuote.close > 0 && (!mapped.currPrice || prev.marketQuote.source)) {
+          mapped.currPrice = Number(prev.marketQuote.close);
+        }
+        if (prev.marketQuote.open > 0 && !mapped.listPrice) {
+          mapped.listPrice = Number(prev.marketQuote.open);
+        }
+        changed = true;
+      }
+      if (prev.allotmentIso && !mapped.allotmentIso) { mapped.allotmentIso = prev.allotmentIso; changed = true; }
+      if (prev.allotmentDate && !mapped.allotmentDate) { mapped.allotmentDate = prev.allotmentDate; changed = true; }
+      if (prev.listingIso && !mapped.listingIso) { mapped.listingIso = prev.listingIso; changed = true; }
+      if (prev.openIso && !mapped.openIso) { mapped.openIso = prev.openIso; changed = true; }
+      if (prev.closeIso && !mapped.closeIso) { mapped.closeIso = prev.closeIso; changed = true; }
+      if (prev.issuePrice > 0 && (!mapped.issuePrice || mapped.issuePrice <= 0)) {
+        mapped.issuePrice = prev.issuePrice;
+        if (prev.priceBand && (!mapped.priceBand || mapped.priceBand === "TBA")) mapped.priceBand = prev.priceBand;
+        changed = true;
+      }
+      if (prev.lotSize > 1 && (!mapped.lotSize || mapped.lotSize <= 1)) {
+        mapped.lotSize = prev.lotSize;
+        changed = true;
+      }
+      if (mapped.lotSize > 1 && mapped.issuePrice > 0 && (!mapped.minInvest || mapped.minInvest === "TBA" || mapped.minInvest === "Check Lot")) {
+        mapped.minInvest = `₹${Math.round(mapped.issuePrice * mapped.lotSize).toLocaleString("en-IN")}`;
+      }
+      if (prev.financialsLoaded) {
         mapped.financialsLoaded = true;
         mapped.financialsUnavailable = false;
         mapped.rhpSourceUrl = prev.rhpSourceUrl || "";
@@ -739,6 +1266,26 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
           mapped.freshIssue = prev.freshIssue;
         }
         if (prev.registrar && mapped.registrar === "NSE / BSE") mapped.registrar = prev.registrar;
+        changed = true;
+      }
+      if (mapped.smartMoney && (mapped.allotmentIso || mapped.listingIso || prev.smartMoney)) {
+        const locks = computeAnchorLockInDates(
+          mapped.allotmentIso,
+          mapped.listingIso,
+          mapped.smartMoney.anchorLockIn30 !== "TBA" ? mapped.smartMoney.anchorLockIn30 : prev.smartMoney?.anchorLockIn30,
+          mapped.smartMoney.anchorLockIn90 !== "TBA" ? mapped.smartMoney.anchorLockIn90 : prev.smartMoney?.anchorLockIn90
+        );
+        mapped.smartMoney.anchorLockIn30 = locks.lock30;
+        mapped.smartMoney.anchorLockIn90 = locks.lock90;
+      }
+      if (changed) {
+        if (mapped.issuePrice > 0) {
+          if (mapped.listPrice > 0) mapped.listingGainPct = +(((mapped.listPrice - mapped.issuePrice) / mapped.issuePrice) * 100).toFixed(2);
+          if (mapped.currPrice > 0) mapped.currGainPct = +(((mapped.currPrice - mapped.issuePrice) / mapped.issuePrice) * 100).toFixed(2);
+          if (mapped.listingGainPct != null || mapped.currGainPct != null) {
+            mapped.actualListingGain = mapped.listingGainPct != null ? mapped.listingGainPct : mapped.currGainPct;
+          }
+        }
         runAutoAnalyst(mapped);
       }
       return mapped;
@@ -763,6 +1310,7 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
         lot_size: mv.lotSize || 0,
         open: mv.openIso || "",
         close: mv.closeIso || "",
+        allotment: mv.allotmentIso || "",
         listing: mv.listingIso || "",
         registrar: mv.registrar || "NSE / BSE",
         pe: mv.pe || 0,
@@ -771,7 +1319,7 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
       extraFromMeta.push(preserveLoadedRhp(mapOfficialRecord(synthetic, null, mv)));
     }
 
-    // Strict final deduplication across all feeds (prevents any duplicate card from case/punctuation/feed overlap)
+    // Strict final deduplication across all feeds (prevents any duplicate card & merges missing fields from loser)
     const richnessScore = (x) =>
       (x.logoUrl ? 3 : 0) +
       (x.listPrice > 0 ? 3 : 0) +
@@ -793,11 +1341,65 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
       } else {
         const winner = richnessScore(rec) > richnessScore(existing) ? rec : existing;
         const loser = winner === rec ? existing : rec;
-        if (!winner.shareholderParent && loser.shareholderParent) winner.shareholderParent = loser.shareholderParent;
-        if (!winner.upcomingTier && loser.upcomingTier) winner.upcomingTier = loser.upcomingTier;
-        if (!winner.sebiApprovalDate && loser.sebiApprovalDate) winner.sebiApprovalDate = loser.sebiApprovalDate;
-        if (!winner.drhpDate && loser.drhpDate) winner.drhpDate = loser.drhpDate;
-        if (!winner.logoUrl && loser.logoUrl) winner.logoUrl = loser.logoUrl;
+        let merged = false;
+        if (!winner.shareholderParent && loser.shareholderParent) { winner.shareholderParent = loser.shareholderParent; merged = true; }
+        if (!winner.upcomingTier && loser.upcomingTier) { winner.upcomingTier = loser.upcomingTier; merged = true; }
+        if (!winner.sebiApprovalDate && loser.sebiApprovalDate) { winner.sebiApprovalDate = loser.sebiApprovalDate; merged = true; }
+        if (!winner.drhpDate && loser.drhpDate) { winner.drhpDate = loser.drhpDate; merged = true; }
+        if (!winner.logoUrl && loser.logoUrl) { winner.logoUrl = loser.logoUrl; merged = true; }
+        if (!winner.openIso && loser.openIso) { winner.openIso = loser.openIso; merged = true; }
+        if (!winner.closeIso && loser.closeIso) { winner.closeIso = loser.closeIso; merged = true; }
+        if (!winner.allotmentIso && loser.allotmentIso) { winner.allotmentIso = loser.allotmentIso; merged = true; }
+        if (!winner.listingIso && loser.listingIso) { winner.listingIso = loser.listingIso; merged = true; }
+        if ((!winner.issuePrice || winner.issuePrice <= 0) && loser.issuePrice > 0) {
+          winner.issuePrice = loser.issuePrice;
+          if (!winner.priceBand || winner.priceBand === "TBA") winner.priceBand = loser.priceBand;
+          merged = true;
+        }
+        if ((!winner.lotSize || winner.lotSize <= 1) && loser.lotSize > 1) {
+          winner.lotSize = loser.lotSize;
+          merged = true;
+        }
+        if (winner.lotSize > 1 && winner.issuePrice > 0 && (!winner.minInvest || winner.minInvest === "TBA" || winner.minInvest === "Check Lot")) {
+          winner.minInvest = `₹${Math.round(winner.issuePrice * winner.lotSize).toLocaleString("en-IN")}`;
+        }
+        if (!winner.gmp && loser.gmp) {
+          winner.gmp = loser.gmp;
+          winner.gmpPercent = loser.gmpPercent || (winner.issuePrice > 0 ? +((loser.gmp / winner.issuePrice) * 100).toFixed(1) : 0);
+          merged = true;
+        }
+        if (!winner.listPrice && loser.listPrice > 0) { winner.listPrice = loser.listPrice; merged = true; }
+        if (!winner.currPrice && loser.currPrice > 0) { winner.currPrice = loser.currPrice; merged = true; }
+        if (loser.totalSubNum != null && (winner.totalSubNum == null || loser.totalSubNum > winner.totalSubNum)) {
+          winner.totalSubNum = loser.totalSubNum;
+          winner.subscription.total = `${Number(loser.totalSubNum).toFixed(2)}x`;
+          merged = true;
+        }
+        if (loser.qibSub > (winner.qibSub || 0)) {
+          winner.qibSub = loser.qibSub;
+          winner.subscription.qib = `${Number(loser.qibSub).toFixed(2)}x`;
+          merged = true;
+        }
+        if (loser.niiSub > (winner.niiSub || 0)) {
+          winner.niiSub = loser.niiSub;
+          winner.subscription.nii = `${Number(loser.niiSub).toFixed(2)}x`;
+          merged = true;
+        }
+        if (merged) {
+          if (winner.smartMoney && (winner.allotmentIso || winner.listingIso)) {
+            const locks = computeAnchorLockInDates(winner.allotmentIso, winner.listingIso, winner.smartMoney.anchorLockIn30, winner.smartMoney.anchorLockIn90);
+            winner.smartMoney.anchorLockIn30 = locks.lock30;
+            winner.smartMoney.anchorLockIn90 = locks.lock90;
+          }
+          if (winner.issuePrice > 0) {
+            if (winner.listPrice > 0) winner.listingGainPct = +(((winner.listPrice - winner.issuePrice) / winner.issuePrice) * 100).toFixed(2);
+            if (winner.currPrice > 0) winner.currGainPct = +(((winner.currPrice - winner.issuePrice) / winner.issuePrice) * 100).toFixed(2);
+            if (winner.listingGainPct != null || winner.currGainPct != null) {
+              winner.actualListingGain = winner.listingGainPct != null ? winner.listingGainPct : winner.currGainPct;
+            }
+          }
+          runAutoAnalyst(winner);
+        }
         dedupMap.set(dedupKey, winner);
       }
     }
@@ -808,13 +1410,7 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
     if (equityOnly.length > 0) {
       remoteIPOs = equityOnly;
       lastLiveSyncMs = Date.now();
-      try {
-        const prioritized = [
-          ...equityOnly.filter((x) => x.status === "live" || x.status === "open" || x.upcomingTier || x.shareholderParent),
-          ...equityOnly.filter((x) => !(x.status === "live" || x.status === "open" || x.upcomingTier || x.shareholderParent))
-        ];
-        localStorage.setItem("hdRemoteIPOs", JSON.stringify(prioritized.slice(0, 180)));
-      } catch (_) {}
+      saveRemoteIposCache();
       renderCurrentPage();
       prewarmLiveIpoFinancials();
       if (manualClick) showNotice(`Live Sync Complete! ${equityOnly.length} IPOs (Live, Upcoming & Closed updated).`);
@@ -825,6 +1421,19 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
     isSyncingLive = false;
     if (btn) btn.innerHTML = `<span class="dot"></span> SYNC`;
   }
+}
+
+function saveRemoteIposCache() {
+  if (!Array.isArray(remoteIPOs) || !remoteIPOs.length) return;
+  try {
+    const isPriority = (x) =>
+      x && (x.status === "live" || x.status === "open" || x.upcomingTier || x.shareholderParent || x.financialsLoaded || x.marketQuoteLoaded);
+    const prioritized = [
+      ...remoteIPOs.filter(isPriority),
+      ...remoteIPOs.filter((x) => !isPriority(x))
+    ];
+    localStorage.setItem("hdRemoteIPOs", JSON.stringify(prioritized.slice(0, 180)));
+  } catch (_) {}
 }
 
 // Auto live-update subscription & GMP every 45 seconds while app is open
@@ -842,9 +1451,14 @@ document.addEventListener("visibilitychange", () => {
 
 let visibleIpoLimit = 60;
 let upcomingSubFilter = "all";
-
+let closedSubFilter = "all";
 function setUpcomingSubFilter(val) {
   upcomingSubFilter = val;
+  visibleIpoLimit = 60;
+  renderIPOs();
+}
+function setClosedSubFilter(val) {
+  closedSubFilter = val;
   visibleIpoLimit = 60;
   renderIPOs();
 }
@@ -880,7 +1494,15 @@ function renderIPOs() {
   const todayIso = getTodayIstIso();
   const allBase = getAllIPOs().filter((ipo) => {
     const matchCategory = currentCategory === "all" || ipo.category === currentCategory;
-    const matchTab = q ? true : (ipo.status === currentTab);
+    const lc = getIpoLifecycleInfo(ipo, todayIso);
+    let matchTab = true;
+    if (!q) {
+      if (currentTab === "live") matchTab = lc.stage === "live";
+      else if (currentTab === "upcoming") matchTab = lc.stage === "upcoming";
+      else if (currentTab === "closed") matchTab = lc.stage === "closed_awaiting" || lc.stage === "allotted";
+      else if (currentTab === "listed") matchTab = lc.stage === "listed";
+      else matchTab = ipo.status === currentTab;
+    }
     const matchSearch = ipo.name.toLowerCase().includes(q) || String(ipo.symbol || "").toLowerCase().includes(q);
     return matchCategory && matchTab && matchSearch;
   });
@@ -929,6 +1551,26 @@ function renderIPOs() {
       const db = b.sebiApprovalDate ? Date.parse(b.sebiApprovalDate) || 0 : (b.drhpDate ? Date.parse(b.drhpDate) || 0 : 0);
       return db - da;
     });
+  } else if (!q && currentTab === "closed") {
+    const countAwaiting = allBase.filter(i => getIpoLifecycleInfo(i, todayIso).stage === "closed_awaiting").length;
+    const countAllotted = allBase.filter(i => getIpoLifecycleInfo(i, todayIso).stage === "allotted").length;
+    upcomingFilterBarHtml = `
+      <div class="upcoming-sub-bar">
+        <button class="up-chip ${closedSubFilter === "all" ? "active" : ""}" onclick="setClosedSubFilter('all')">All Closed (${allBase.length})</button>
+        <button class="up-chip ${closedSubFilter === "closed_awaiting" ? "active" : ""}" onclick="setClosedSubFilter('closed_awaiting')">⏳ Allotment Awaiting (${countAwaiting})</button>
+        <button class="up-chip ${closedSubFilter === "allotted" ? "active" : ""}" onclick="setClosedSubFilter('allotted')">🎉 Allotted • Listing Awaiting (${countAllotted})</button>
+      </div>
+    `;
+    if (closedSubFilter === "closed_awaiting") {
+      filtered = allBase.filter(i => getIpoLifecycleInfo(i, todayIso).stage === "closed_awaiting");
+    } else if (closedSubFilter === "allotted") {
+      filtered = allBase.filter(i => getIpoLifecycleInfo(i, todayIso).stage === "allotted");
+    }
+    filtered.sort((a, b) => {
+      const aKey = a.closeIso || a.closeSort || "1999-01-01";
+      const bKey = b.closeIso || b.closeSort || "1999-01-01";
+      return bKey.localeCompare(aKey);
+    });
   } else if (!q) {
     if (currentTab === "live") {
       filtered.sort((a, b) => {
@@ -937,17 +1579,22 @@ function renderIPOs() {
         if (aOpen !== bOpen) return bOpen.localeCompare(aOpen);
         return (Number(b.totalSubNum) || 0) - (Number(a.totalSubNum) || 0);
       });
-    } else if (currentTab === "closed") {
+    } else if (currentTab === "listed") {
       filtered.sort((a, b) => {
-        const aKey = (a.closeSort && a.closeSort <= todayIso) ? a.closeSort : (a.openSort && a.openSort <= todayIso ? a.openSort : "1999-01-01");
-        const bKey = (b.closeSort && b.closeSort <= todayIso) ? b.closeSort : (b.openSort && b.openSort <= todayIso ? b.openSort : "1999-01-01");
+        const aLc = getIpoLifecycleInfo(a, todayIso).dates;
+        const bLc = getIpoLifecycleInfo(b, todayIso).dates;
+        const aKey = (aLc.listingIso && aLc.listingIso <= todayIso) ? aLc.listingIso : ((a.closeSort && a.closeSort <= todayIso) ? a.closeSort : (a.openSort && a.openSort <= todayIso ? a.openSort : "1999-01-01"));
+        const bKey = (bLc.listingIso && bLc.listingIso <= todayIso) ? bLc.listingIso : ((b.closeSort && b.closeSort <= todayIso) ? b.closeSort : (b.openSort && b.openSort <= todayIso ? b.openSort : "1999-01-01"));
         return bKey.localeCompare(aKey);
       });
     }
   }
 
   if (filtered.length === 0) {
-    mainContent.innerHTML = upcomingFilterBarHtml + `<div class="empty-box">Is category mein abhi koi IPO nahi mila. (Upar Search mein koi bhi naam type karein!)</div>`;
+    const emptyMsg = currentTab === "closed"
+      ? "Abhi koi IPO Allotment ya Listing waiting mein nahi hai. Listed IPOs dekhne ke liye upar 'Listed' tab par click karein."
+      : "Is category mein abhi koi IPO nahi mila. (Upar Search mein koi bhi naam type karein!)";
+    mainContent.innerHTML = upcomingFilterBarHtml + `<div class="empty-box">${emptyMsg}</div>`;
     return;
   }
 
@@ -1110,10 +1757,12 @@ function buildIPOCard(ipo) {
   const offerDateText = ipo.offerDateDisplay || formatOfferDateDisplay(ipo.openIso, ipo.closeIso, ipo.dates);
 
   const gmpClass = ipo.gmpPercent >= 10 || (ipo.gmp && Number(ipo.gmp) > 0) ? "gmp-green" : (ipo.gmpPercent < 0 ? "gmp-red" : "");
-  const offerPriceDisplay = `₹${formatOfferPriceClean(ipo.priceBand, ipo.issuePrice)}`;
+  const cleanedOfferPrice = formatOfferPriceClean(ipo.priceBand, ipo.issuePrice);
+  const offerPriceDisplay = cleanedOfferPrice === "TBA" ? "TBA" : `₹${cleanedOfferPrice}`;
   const minInvestSub = ipo.lotSize && ipo.lotSize > 1 ? ` (${ipo.lotSize} sh)` : "";
 
-  const isListedClosed = ipo.status === "closed" && (Number(ipo.listPrice) > 0 || Number(ipo.currPrice) > 0);
+  const lc = getIpoLifecycleInfo(ipo, getTodayIstIso());
+  const isListedClosed = (lc.stage === "listed" || ipo.status === "closed") && (Number(ipo.listPrice) > 0 || Number(ipo.currPrice) > 0);
   const mktOpen = isIndianMarketOpenNow();
 
   let cardGridHtml = "";
@@ -1225,6 +1874,7 @@ function buildIPOCard(ipo) {
             <div class="ipo-name">${escapeHtml(ipo.name)}</div>
             <div class="card-meta-row">
               <span class="card-date-pill">${calSvg}<span>${escapeHtml(dateBadgeText)}</span></span>
+              ${buildStageBadgeHtml(lc)}
             </div>
           </div>
         </div>
@@ -1266,7 +1916,8 @@ function shareSingleIpo(id) {
   const url = getShareAppLink();
   const displayName = String(ipo.name || "IPO").replace(/\s+(Limited|Ltd\.?)$/i, "").trim();
   const offerDateText = ipo.offerDateDisplay || ipo.dates || "TBA";
-  const priceText = formatOfferPriceClean(ipo.priceBand, ipo.issuePrice);
+  const cleanedPrice = formatOfferPriceClean(ipo.priceBand, ipo.issuePrice);
+  const priceText = cleanedPrice === "TBA" ? "TBA" : `₹${cleanedPrice}`;
   const lotText = ipo.lotSize && ipo.lotSize > 1 ? `${ipo.lotSize} Shares` : "Check App";
   const subText = ipo.totalSubNum != null ? `${Number(ipo.totalSubNum).toFixed(2)} times` : (ipo.subscription?.total || "TBA");
   const gmpText = ipo.gmp ? `₹${ipo.gmp} (${ipo.gmpPercent}%)` : (ipo.actualListingGain != null ? `${ipo.actualListingGain.toFixed(1)}%` : "Check Live");
@@ -1275,7 +1926,7 @@ function shareSingleIpo(id) {
   const msg = [
     `📊 *${displayName} IPO — Live Update*`,
     `📅 Offer Date: ${offerDateText}`,
-    `💰 Offer Price: ₹${priceText} | Lot Size: ${lotText}`,
+    `💰 Offer Price: ${priceText} | Lot Size: ${lotText}`,
     `🔥 Exp. Premium (GMP): *${gmpText}*`,
     `📈 Subscription: ${subText} | Issue Size: ${sizeText}`,
     ``,
@@ -1326,23 +1977,27 @@ function shareSingleIpo(id) {
 function renderGMPPage() {
   const top = [...getAllIPOs()]
     .filter(i => i.status === "live" || i.status === "upcoming" || i.actualListingGain != null)
-    .slice(0, 40)
-    .sort((a, b) => b.gmpPercent - a.gmpPercent);
+    .sort((a, b) => (Number(b.gmpPercent) || 0) - (Number(a.gmpPercent) || 0))
+    .slice(0, 40);
 
   mainContent.innerHTML = `
     <div class="page-title">📈 Live Demand & Listing Gains</div>
-    ${top.map(ipo => `
+    ${top.map(ipo => {
+      const gmpVal = Number(ipo.gmpPercent) || 0;
+      const gmpColor = gmpVal >= 10 ? "#16a34a" : (gmpVal > 0 ? "#d97706" : (gmpVal < 0 ? "#dc2626" : "#475569"));
+      return `
       <div class="gmp-row" onclick="openAnalysis('${String(ipo.id).replace(/'/g, "\\'")}')">
         <div class="gmp-left">
           <h4>${escapeHtml(ipo.name)}</h4>
-          <p>Issue: ₹${ipo.issuePrice} ${ipo.currPrice ? `→ Live: <b>₹${ipo.currPrice}</b>` : `(${ipo.status.toUpperCase()})`}</p>
+          <p>Issue: ${ipo.issuePrice > 0 ? `₹${ipo.issuePrice}` : "TBA"} ${ipo.currPrice ? `→ Live: <b>₹${ipo.currPrice}</b>` : `(${ipo.status.toUpperCase()})`}</p>
         </div>
         <div class="gmp-right">
-          <div class="gmp-big" style="color:${ipo.gmpPercent >= 10 ? '#16a34a' : '#dc2626'}">${ipo.gmpPercent ? (ipo.gmpPercent > 0 ? '+' : '') + ipo.gmpPercent + '%' : escapeHtml(ipo.subscription.total)}</div>
+          <div class="gmp-big" style="color:${gmpColor}">${gmpVal !== 0 ? (gmpVal > 0 ? "+" : "") + gmpVal + "%" : escapeHtml(ipo.subscription.total)}</div>
           <span class="verdict-pill ${getVerdictClass(ipo.verdict)}" style="font-size:10px;padding:2px 6px;">${escapeHtml(ipo.verdict)}</span>
         </div>
       </div>
-    `).join("")}
+    `;
+    }).join("")}
   `;
 }
 
@@ -1526,8 +2181,39 @@ function applyFinancialsReportToIpo(ipo, finData) {
   }
   if (det.registrar) ipo.registrar = det.registrar;
   if (det.issueSize && (!ipo.issueSize || ipo.issueSize === "NSE/BSE")) ipo.issueSize = det.issueSize;
-  if (det.priceBand && (!ipo.priceBand || ipo.priceBand === "₹100")) ipo.priceBand = det.priceBand;
+  if (det.priceBand) {
+    if (!ipo.priceBand || ipo.priceBand === "TBA" || ipo.priceBand === "₹100") ipo.priceBand = det.priceBand;
+    if (!ipo.issuePrice || ipo.issuePrice <= 0) {
+      const parsedUpper = parseUpperBandPrice(det.priceBand);
+      if (parsedUpper > 0) ipo.issuePrice = parsedUpper;
+    }
+  }
+  if (ipo.lotSize > 1 && ipo.issuePrice > 0 && (!ipo.minInvest || ipo.minInvest === "TBA" || ipo.minInvest === "Check Lot")) {
+    ipo.minInvest = `₹${Math.round(ipo.issuePrice * ipo.lotSize).toLocaleString("en-IN")}`;
+  }
   if (det.listingDate && (!ipo.listingDate || ipo.listingDate === "TBA")) ipo.listingDate = det.listingDate;
+  if (det.listingDate && !ipo.listingIso) {
+    const parsedList = parseLooseDateToIso(det.listingDate);
+    if (parsedList) ipo.listingIso = parsedList;
+  }
+  if (det.allotmentDate) {
+    ipo.allotmentDate = det.allotmentDate;
+    const parsedAllot = parseLooseDateToIso(det.allotmentDate);
+    if (parsedAllot) ipo.allotmentIso = parsedAllot;
+  }
+  if (det.openDate && !ipo.openIso) {
+    const parsedOpen = parseLooseDateToIso(det.openDate);
+    if (parsedOpen) ipo.openIso = parsedOpen;
+  }
+  if (det.closeDate && !ipo.closeIso) {
+    const parsedClose = parseLooseDateToIso(det.closeDate);
+    if (parsedClose) ipo.closeIso = parsedClose;
+  }
+  if (ipo.smartMoney && (ipo.allotmentIso || ipo.listingIso)) {
+    const locks = computeAnchorLockInDates(ipo.allotmentIso, ipo.listingIso, ipo.smartMoney.anchorLockIn30, ipo.smartMoney.anchorLockIn90);
+    ipo.smartMoney.anchorLockIn30 = locks.lock30;
+    ipo.smartMoney.anchorLockIn90 = locks.lock90;
+  }
 
   const fs = finData.subscription || {};
   if (fs.totalNum != null && fs.totalNum > 0) {
@@ -1542,7 +2228,14 @@ function applyFinancialsReportToIpo(ipo, finData) {
     ipo.qibSub = mergedQib;
     ipo.subscription.qib = `${mergedQib.toFixed(2)}x`;
   }
-  if (fs.nii && ipo.subscription.nii === "-") ipo.subscription.nii = fs.nii;
+  const fsNiiNum = parseSubMultipleVal(fs.nii);
+  if (fsNiiNum > 0) {
+    const mergedNii = Math.max(Number(ipo.niiSub) || 0, fsNiiNum);
+    ipo.niiSub = mergedNii;
+    ipo.subscription.nii = `${mergedNii.toFixed(2)}x`;
+  } else if (fs.nii && ipo.subscription.nii === "-") {
+    ipo.subscription.nii = fs.nii;
+  }
   if (fs.retail && ipo.subscription.retail === "-") ipo.subscription.retail = fs.retail;
   if (fs.applications) ipo.subscription.applications = fs.applications;
   if (fs.asOn) ipo.subscription.asOn = fs.asOn;
@@ -1561,6 +2254,25 @@ async function fetchIpoFinancialsUnified(ipo) {
   }
   const finUrl = `/api/hdipo/financials?name=${encodeURIComponent(ipo.name)}&slug=${encodeURIComponent(ipo.slug || "")}`;
   const res = await fetch(finUrl).catch(() => null);
+  if (res && res.ok) {
+    return res.json().catch(() => null);
+  }
+  return null;
+}
+
+async function fetchMarketQuoteUnified(ipo) {
+  const sym = String(ipo.symbol || "").trim();
+  const name = String(ipo.name || "").trim();
+  const board = ipo.category || "mainboard";
+  const listingIso = ipo.listingIso || "";
+  if (isNativeApkRuntime) {
+    if (typeof window.fetchNativeMarketQuote === "function") {
+      return window.fetchNativeMarketQuote(sym, name, board, listingIso).catch(() => null);
+    }
+    return null;
+  }
+  const url = `/api/hdipo/market-quote?symbol=${encodeURIComponent(sym)}&name=${encodeURIComponent(name)}&board=${encodeURIComponent(board)}&listingIso=${encodeURIComponent(listingIso)}`;
+  const res = await fetch(url).catch(() => null);
   if (res && res.ok) {
     return res.json().catch(() => null);
   }
@@ -1601,7 +2313,7 @@ async function prewarmLiveIpoFinancials() {
   }));
 
   if (anyUpdated) {
-    try { localStorage.setItem("hdRemoteIPOs", JSON.stringify(remoteIPOs.slice(0, 120))); } catch (_) {}
+    saveRemoteIposCache();
     renderCurrentPage();
   }
 }
@@ -1624,17 +2336,38 @@ async function openAnalysis(id) {
     }
   }
 
-  const needsFetch = unlocked && !ipo.financialsLoaded;
-  drawModal(ipo, needsFetch);
+  const lcNow = getIpoLifecycleInfo(ipo, getTodayIstIso());
+  const shouldFetchQuote =
+    !ipo.marketQuoteLoaded &&
+    (lcNow.stage === "listed" || Number(ipo.listPrice) > 0 || Number(ipo.currPrice) > 0);
+  const needsFetch = (unlocked && !ipo.financialsLoaded) || shouldFetchQuote;
+  drawModal(ipo, unlocked && !ipo.financialsLoaded);
 
   if (!needsFetch) return;
 
   try {
-    const [finData, detRes, subRes] = await Promise.all([
-      fetchIpoFinancialsUnified(ipo),
-      ipo.slug ? hdFetchText(`https://ipos.markets/data/issue/${ipo.slug}.json?v=${Date.now()}`).catch(() => null) : Promise.resolve(null),
-      ipo.slug ? hdFetchText(`https://ipos.markets/api/v1/subscription?symbol=${encodeURIComponent(ipo.slug)}`).catch(() => null) : Promise.resolve(null)
+    const [finData, detRes, subRes, quoteData] = await Promise.all([
+      (unlocked && !ipo.financialsLoaded) ? fetchIpoFinancialsUnified(ipo) : Promise.resolve(null),
+      (unlocked && !ipo.financialsLoaded && ipo.slug) ? hdFetchText(`https://ipos.markets/data/issue/${ipo.slug}.json?v=${Date.now()}`).catch(() => null) : Promise.resolve(null),
+      (unlocked && !ipo.financialsLoaded && ipo.slug) ? hdFetchText(`https://ipos.markets/api/v1/subscription?symbol=${encodeURIComponent(ipo.slug)}`).catch(() => null) : Promise.resolve(null),
+      shouldFetchQuote ? fetchMarketQuoteUnified(ipo) : Promise.resolve(null)
     ]);
+
+    if (shouldFetchQuote) {
+      ipo.marketQuoteLoaded = true;
+      if (quoteData && quoteData.found) {
+        ipo.marketQuote = quoteData;
+        if (quoteData.close > 0 && (!ipo.currPrice || quoteData.source)) ipo.currPrice = Number(quoteData.close);
+        if (quoteData.open > 0 && !ipo.listPrice) ipo.listPrice = Number(quoteData.open);
+        if (ipo.issuePrice > 0) {
+          if (ipo.listPrice > 0) ipo.listingGainPct = +(((ipo.listPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
+          if (ipo.currPrice > 0) ipo.currGainPct = +(((ipo.currPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
+          if (ipo.listingGainPct != null || ipo.currGainPct != null) {
+            ipo.actualListingGain = ipo.listingGainPct != null ? ipo.listingGainPct : ipo.currGainPct;
+          }
+        }
+      }
+    }
 
     if (detRes && detRes.ok) {
       const d = await detRes.json();
@@ -1653,7 +2386,20 @@ async function openAnalysis(id) {
       }
       if (d.registrar || d.registrar_slug) ipo.registrar = d.registrar || d.registrar_slug;
       if (d.current_price || d.cmp) ipo.currPrice = Number(d.current_price || d.cmp);
-      if (d.issue_price_clean) ipo.issuePrice = Number(d.issue_price_clean);
+      if (d.issue_price_clean) {
+        ipo.issuePrice = Number(d.issue_price_clean);
+        if (!ipo.priceBand || ipo.priceBand === "TBA") ipo.priceBand = `₹${ipo.issuePrice}`;
+        if (ipo.lotSize > 1 && (!ipo.minInvest || ipo.minInvest === "TBA" || ipo.minInvest === "Check Lot")) {
+          ipo.minInvest = `₹${Math.round(ipo.issuePrice * ipo.lotSize).toLocaleString("en-IN")}`;
+        }
+      }
+      if (ipo.issuePrice > 0) {
+        if (ipo.listPrice > 0) ipo.listingGainPct = +(((ipo.listPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
+        if (ipo.currPrice > 0) ipo.currGainPct = +(((ipo.currPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
+        if (ipo.listingGainPct != null || ipo.currGainPct != null) {
+          ipo.actualListingGain = ipo.listingGainPct != null ? ipo.listingGainPct : ipo.currGainPct;
+        }
+      }
       if (Array.isArray(d.lockins) && d.lockins.length) {
         if (d.lockins[0]?.date) ipo.smartMoney.anchorLockIn30 = d.lockins[0].date;
         if (d.lockins[1]?.date) ipo.smartMoney.anchorLockIn90 = d.lockins[1].date;
@@ -1673,7 +2419,11 @@ async function openAnalysis(id) {
           ipo.qibSub = mergedQib;
           ipo.subscription.qib = mergedQib.toFixed(2) + "x";
         }
-        if (niiT > 0 && ipo.subscription.nii === "-") ipo.subscription.nii = niiT.toFixed(2) + "x";
+        if (niiT > 0) {
+          const mergedNii = Math.max(Number(ipo.niiSub) || 0, niiT);
+          ipo.niiSub = mergedNii;
+          ipo.subscription.nii = mergedNii.toFixed(2) + "x";
+        }
         if (retT > 0 && ipo.subscription.retail === "-") ipo.subscription.retail = retT.toFixed(2) + "x";
       }
     }
@@ -1691,7 +2441,11 @@ async function openAnalysis(id) {
         ipo.qibSub = mergedQib;
         ipo.subscription.qib = mergedQib.toFixed(2) + "x";
       }
-      if (s.categories?.NII?.times != null && ipo.subscription.nii === "-") ipo.subscription.nii = Number(s.categories.NII.times).toFixed(2) + "x";
+      if (s.categories?.NII?.times != null && Number(s.categories.NII.times) > 0) {
+        const mergedNii = Math.max(Number(ipo.niiSub) || 0, Number(s.categories.NII.times));
+        ipo.niiSub = mergedNii;
+        ipo.subscription.nii = mergedNii.toFixed(2) + "x";
+      }
       if (s.categories?.RII?.times != null && ipo.subscription.retail === "-") ipo.subscription.retail = Number(s.categories.RII.times).toFixed(2) + "x";
     }
 
@@ -1712,7 +2466,7 @@ async function openAnalysis(id) {
     }
 
     ipo = runAutoAnalyst(ipo);
-    try { localStorage.setItem("hdRemoteIPOs", JSON.stringify(remoteIPOs.slice(0, 120))); } catch (_) {}
+    saveRemoteIposCache();
     renderCurrentPage();
     if (activeAnalysisIpoId === String(ipo.id)) {
       drawModal(ipo, false);
@@ -1865,7 +2619,7 @@ function drawModal(ipo, isLoading) {
       <div class="section-heading">📋 Basic Issue Details (Sabke Liye Free)</div>
       <div class="kv-row"><span class="kv-label">Issue Price / Size</span><span class="kv-val">${escapeHtml(ipo.priceBand)} | ${escapeHtml(ipo.issueSize)}</span></div>
       ${modalPriceRowsHtml}
-      <div class="kv-row"><span class="kv-label">Dates / Status</span><span class="kv-val">${escapeHtml(ipo.dates)} (${escapeHtml(ipo.status.toUpperCase())})</span></div>
+      <div class="kv-row"><span class="kv-label">Dates / Status</span><span class="kv-val">${escapeHtml(ipo.dates)} (${escapeHtml(getIpoLifecycleInfo(ipo, getTodayIstIso()).label)})</span></div>
       <div class="kv-row"><span class="kv-label">Subscription (Tot / QIB / NII / Ret)</span><span class="kv-val">${escapeHtml(ipo.subscription.total)} | ${escapeHtml(ipo.subscription.qib)} / ${escapeHtml(ipo.subscription.nii)} / ${escapeHtml(ipo.subscription.retail)}</span></div>
       <div class="kv-row" style="border:none;"><span class="kv-label">Registrar</span><span class="kv-val">${escapeHtml(ipo.registrar)}</span></div>
     </div>
@@ -1896,6 +2650,7 @@ function drawModal(ipo, isLoading) {
         <div class="section-heading">✅ Plus Points & ⚠️ Risks</div>
         <ul class="pm-list">${ipo.plusPoints.map(p => `<li>🟢 ${escapeHtml(p)}</li>`).join("")}</ul>
         <ul class="pm-list" style="margin-top:8px;">${ipo.minusPoints.map(m => `<li>🔴 ${escapeHtml(m)}</li>`).join("")}</ul>
+        ${(() => { const st = classifyIpoSectorTrend(ipo); return `<ul class="pm-list" style="margin-top:8px;"><li>${st.icon} ${escapeHtml(st.text)}</li></ul>`; })()}
       </div>
 
       ${businessOverviewHtml}
@@ -1919,24 +2674,7 @@ function drawModal(ipo, isLoading) {
 
       ${buildLotCalculatorHtml(ipo, safeId)}
 
-      <div class="section-card post-card">
-        <div class="section-heading">📈 Post-Listing Strategy (Data ke Hisab se)</div>
-        <div class="kv-row"><span class="kv-label">Kitne Din Rakhna Hai?</span><span class="kv-val">${escapeHtml(ipo.postListing.holdingDays)}</span></div>
-        <div class="target-sl-grid">
-          <div class="ts-box target"><small>Target 1 & Target 2</small><strong>${escapeHtml(ipo.postListing.target1)}<br>${escapeHtml(ipo.postListing.target2)}</strong></div>
-          <div class="ts-box sl"><small>Data-Based Stop Loss (SL)</small><strong>${escapeHtml(ipo.postListing.stopLoss)}</strong></div>
-        </div>
-        <div class="logic-note"><b>💡 Kyun yeh Target & SL?</b><br>${escapeHtml(ipo.postListing.logic)}</div>
-
-        <div class="calc-box">
-          <b style="font-size:12.5px;">🧮 Live Listing Price Analyzer</b>
-          <div class="calc-row">
-            <input type="number" id="livePriceInput" value="${ipo.currPrice || ''}" placeholder="Live Price (₹) daalein...">
-            <button onclick="analyzeLivePrice('${safeId}')">Check</button>
-          </div>
-          <div id="liveCalcResult" class="calc-result hidden"></div>
-        </div>
-      </div>
+      ${buildPostListing2StageHtml(ipo, safeId)}
   `;
 
   analysisModal.innerHTML = `
@@ -1947,6 +2685,8 @@ function drawModal(ipo, isLoading) {
     </div>
     <div class="modal-body">
       ${isLoading && unlocked ? `<p class="loading-banner">⏳ 3–4 Saal ka RHP Pichhla Data (Financials), Ratios & Market Demand load ho raha hai...</p>` : ""}
+
+      ${buildIpoTimelineStrip(ipo, getTodayIstIso())}
 
       <div class="section-card hero-decision">
         <div class="hero-top">
@@ -1977,48 +2717,408 @@ function closeAnalysis() {
   analysisModal.classList.add("hidden");
 }
 
-function analyzeLivePrice(id) {
-  const ipo = getAllIPOs().find(item => String(item.id) === String(id));
-  const price = parseFloat(document.getElementById("livePriceInput").value);
-  const resBox = document.getElementById("liveCalcResult");
-  if (!price || price <= 0) { resBox.innerHTML = "Sahi Live Price (₹) daalein."; resBox.classList.remove("hidden"); return; }
+const customPostListingOhlc = {};
 
-  const gainPct = ((price - ipo.issuePrice) / ipo.issuePrice) * 100;
-  const pe = ipo.pe || 24;
-  const indPe = ipo.industryPe || 26;
-  const peLive = +(pe * (price / ipo.issuePrice)).toFixed(1);
-  const fairVal = Math.round(ipo.issuePrice * (indPe / pe));
-  const strongInst = ipo.qibSub >= 15 && ipo.ofsPercent <= 40;
+function parseSubMultipleVal(val) {
+  if (val == null || val === "") return 0;
+  const n = parseFloat(String(val).replace(/[^0-9.\-]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
 
-  let action, hold, target, sl, reason;
-  if (peLive > indPe * 1.15 && ipo.qibSub < 5) {
-    action = "🔴 EXIT / SELL ON RISE"; hold = "0–2 Days";
-    target = "₹" + Math.round(price * 1.04); sl = "₹" + Math.round(price * 0.97);
-    reason = `P/E (${peLive}x) mehanga hai aur QIB support kamzor hai.`;
-  } else if (price >= fairVal * 1.15) {
-    action = "🟡 60% PROFIT BOOK, 40% TRAIL"; hold = "7–15 Days";
-    target = "₹" + Math.round(price * (strongInst ? 1.14 : 1.06));
-    sl = "₹" + Math.round(ipo.issuePrice + (price - ipo.issuePrice) * 0.65);
-    reason = `Fair Value (₹${fairVal}) se upar hai—aadha profit lock karein.`;
-  } else if (peLive <= indPe && strongInst && gainPct >= 0) {
-    action = "🟢 STRONG HOLD / ADD ON DIPS"; hold = "30–90 Days";
-    target = "₹" + Math.round(Math.max(fairVal, price * 1.18));
-    sl = "₹" + Math.round(Math.max(ipo.issuePrice * 0.96, price * 0.91));
-    reason = `P/E (${peLive}x) sasta hai aur QIB (${ipo.qibSub}x) mazboot hai.`;
-  } else {
-    action = "🟡 CAUTIOUS HOLD WITH SL"; hold = "5–15 Days";
-    target = "₹" + Math.round(Math.max(fairVal, price * 1.08));
-    sl = "₹" + Math.round(price * 0.94);
-    reason = `Valuation (${peLive}x) aur ${ipo.ofsPercent}% OFS ke hisab se tight SL rakhein.`;
+function formatCompactVolume(vol) {
+  const n = Number(vol);
+  if (!Number.isFinite(n) || n <= 0) return "N/A";
+  if (n >= 10000000) return `${(n / 10000000).toFixed(2)} Cr`;
+  if (n >= 100000) return `${(n / 100000).toFixed(2)} L`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function formatRupeeNum(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return "N/A";
+  return n % 1 === 0 ? `₹${n.toLocaleString("en-IN")}` : `₹${n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function computePostListing2Stage(ipo, customInput) {
+  const issuePrice = Number(ipo.issuePrice) > 0 ? Number(ipo.issuePrice) : 0;
+  const qib = parseFloat(ipo.qibSub) || parseSubMultipleVal(ipo.subscription?.qib);
+  const nii = parseFloat(ipo.niiSub) || parseSubMultipleVal(ipo.subscription?.nii);
+  const ofsKnown = Boolean(ipo.ofsPctKnown || (ipo.freshIssue && ipo.freshIssue !== "Check RHP"));
+  const ofsPct = parseFloat(ipo.ofsPercent) || 0;
+  const freshPct = ofsKnown ? Math.max(0, Math.min(100, Math.round(100 - ofsPct))) : null;
+  const pe = parseFloat(ipo.pe) || 0;
+  const indPe = parseFloat(ipo.industryPe) || getSectorBenchmarkPe(ipo);
+  const qibDisplay = qib > 0 ? `${Number(qib.toFixed(2))}x` : "0x";
+  const niiDisplay = nii > 0 ? `${Number(nii.toFixed(2))}x` : "N/A";
+  const mq = ipo.marketQuote && ipo.marketQuote.found ? ipo.marketQuote : null;
+  const ov = customInput || customPostListingOhlc[String(ipo.id)] || null;
+
+  // Real OHLCV resolution (Priority: User 3:30 PM verified entry > Live NSE/BSE Quote > Listing Open/Close feed)
+  const open = ov && ov.open > 0
+    ? Number(ov.open)
+    : (mq && mq.open > 0 ? Number(mq.open) : (Number(ipo.listPrice) > 0 ? Number(ipo.listPrice) : 0));
+  const high = ov && ov.high > 0
+    ? Number(ov.high)
+    : (mq && mq.high > 0 ? Number(mq.high) : 0);
+  const low = ov && ov.low > 0
+    ? Number(ov.low)
+    : (mq && mq.low > 0 ? Number(mq.low) : 0);
+  const close = ov && ov.close > 0
+    ? Number(ov.close)
+    : (mq && mq.close > 0 ? Number(mq.close) : (Number(ipo.listingClosePrice) > 0 ? Number(ipo.listingClosePrice) : (Number(ipo.currPrice) > 0 ? Number(ipo.currPrice) : 0)));
+  const vwap = ov && ov.vwap > 0
+    ? Number(ov.vwap)
+    : (mq && mq.vwap > 0 ? Number(mq.vwap) : (high > 0 && low > 0 && close > 0 ? Number(((high + low + close) / 3).toFixed(2)) : 0));
+  const volume = mq && mq.volume > 0 ? Number(mq.volume) : null;
+  const volumeRatio = mq && mq.volumeRatio > 0 ? Number(mq.volumeRatio) : null;
+  const deliveryPct = ov && ov.deliveryPct > 0 ? Number(ov.deliveryPct) : null;
+  const hasRealOpen = open > 0;
+  const hasRealOhlc = open > 0 && high > 0 && low > 0 && close > 0 && high >= low;
+
+  // Pre-Open reference for Stage 1: Real Listing Open if available, else Issue Price + Live GMP (explicitly labeled as pre-listing estimate)
+  const gmpNum = Number(ipo.gmp) || 0;
+  const stage1Open = hasRealOpen ? open : (issuePrice > 0 ? Math.max(1, Math.round(issuePrice + gmpNum)) : 0);
+  const stage1OpenSource = hasRealOpen
+    ? (ov && ov.open > 0 ? "Entered Pre-Open" : (mq ? `${mq.source} Open` : "Listing Open"))
+    : (gmpNum !== 0 ? "Pre-Listing Est. (Issue + GMP)" : "Issue Price (Pre-Open Pending)");
+
+  // --- STAGE 1: LISTING DAY MORNING CHECK ---
+  let stage1 = { ready: false };
+  if (stage1Open > 0 && issuePrice > 0) {
+    const gapPct = Number((((stage1Open - issuePrice) / issuePrice) * 100).toFixed(1));
+    const peAtOpen = pe > 0 ? Number((pe * (stage1Open / issuePrice)).toFixed(1)) : 0;
+
+    let signalKey = "moderate";
+    let signalLabel = "🟡 Moderate / Wait for Dip";
+    let signalClass = "sig-mod";
+    let signalReason = "";
+
+    const isLowQibHugeGap = (gapPct >= 25 && qib < 5) || (gapPct >= 45 && qib < 15);
+    const isExpensiveWeakQib = peAtOpen > 0 && peAtOpen > indPe * 1.55 && qib < 10;
+    const isHighOfsStretched = freshPct !== null && freshPct < 35 && gapPct >= 20 && qib < 8;
+
+    if (isLowQibHugeGap || isExpensiveWeakQib || isHighOfsStretched) {
+      signalKey = "overheated";
+      signalLabel = "🔴 Overheated / Avoid Chase";
+      signalClass = "sig-over";
+      if (isLowQibHugeGap) {
+        signalReason = `QIB demand kam (${qibDisplay}) hai par Listing Gap +${gapPct}% bahut zyada hai — opening spike chase karne mein trap risk high hai.`;
+      } else if (isExpensiveWeakQib) {
+        signalReason = `Open Price par P/E (${peAtOpen}x vs Ind ~${indPe}x) stretch ho gaya hai aur QIB (${qibDisplay}) strong backing nahi de raha.`;
+      } else {
+        signalReason = `Fresh Issue sirf ${freshPct}% (zyada OFS) aur +${gapPct}% listing gap ke saath profit booking aa sakti hai.`;
+      }
+    } else if (
+      (qib >= 12 || (qib >= 6 && nii >= 15)) &&
+      (peAtOpen === 0 || peAtOpen <= indPe * 1.35) &&
+      gapPct >= -3 &&
+      gapPct <= 45 &&
+      (freshPct === null || freshPct >= 40 || qib >= 20)
+    ) {
+      signalKey = "bullish";
+      signalLabel = "🟢 Strong Bullish Momentum";
+      signalClass = "sig-bull";
+      signalReason = `Strong QIB (${qibDisplay})${nii > 0 ? ` + NII (${niiDisplay})` : ""}${freshPct !== null ? ` + ${freshPct}% Fresh Issue` : ""} aur balanced listing valuation (${peAtOpen > 0 ? `Open P/E ${peAtOpen}x` : `Gap ${gapPct >= 0 ? "+" : ""}${gapPct}%`}) — institutional follow-through possible hai.`;
+    } else {
+      signalKey = "moderate";
+      signalLabel = "🟡 Moderate / Wait for Dip";
+      signalClass = "sig-mod";
+      signalReason = `QIB (${qibDisplay}), NII (${niiDisplay}) aur Listing Gap (${gapPct >= 0 ? "+" : ""}${gapPct}%) mixed hain — open par chase na karein, VWAP ke paas stability ka wait karein.`;
+    }
+
+    // Intraday Target & SL from Listing Open + Day's VWAP + Volatility
+    const anchor = vwap > 0 ? vwap : stage1Open;
+    const realRange = hasRealOhlc ? Math.max(high - low, stage1Open * 0.02) : 0;
+    const volPct = realRange > 0
+      ? Number(Math.min(10, Math.max(2.5, (realRange / stage1Open) * 100)).toFixed(1))
+      : (ipo.category === "sme" ? 5.0 : 4.0);
+    const volPts = realRange > 0
+      ? Math.max(stage1Open * 0.025, Math.min(stage1Open * 0.08, realRange * 0.65))
+      : stage1Open * (volPct / 100);
+
+    const mult = signalKey === "bullish" ? 1.25 : (signalKey === "moderate" ? 0.9 : 0.6);
+    let intradaySl = low > 0
+      ? Math.round(Math.min(low * 0.99, anchor - volPts * 0.65))
+      : Math.round(Math.min(stage1Open, anchor) - volPts * (signalKey === "overheated" ? 0.6 : 0.8));
+    intradaySl = Math.max(1, Math.min(intradaySl, Math.floor(Math.min(stage1Open, anchor) - 1)));
+    let intradayTarget = Math.round(Math.max(stage1Open, anchor) + volPts * mult);
+    intradayTarget = Math.max(intradayTarget, Math.ceil(stage1Open * 1.03), intradaySl + 2);
+
+    stage1 = {
+      ready: true,
+      signalKey,
+      signalLabel,
+      signalClass,
+      signalReason,
+      openPrice: stage1Open,
+      openSource: stage1OpenSource,
+      gapPct,
+      peAtOpen,
+      vwap: vwap > 0 ? vwap : null,
+      volPct,
+      volIsReal: realRange > 0,
+      intradayTarget,
+      intradaySl
+    };
   }
-  resBox.innerHTML = `
-    <div><b>Action:</b> ${action}</div>
-    <div><b>Gain/Loss:</b> ${gainPct.toFixed(1)}% (Live P/E: ${peLive}x)</div>
-    <div><b>Hold:</b> ${hold}</div>
-    <div><b>Target:</b> ${target} | <b>Stop Loss:</b> ${sl}</div>
-    <div style="margin-top:4px;color:#334155;">${reason}</div>
+
+  // --- STAGE 2: 3:30 PM CLOSE TECHNICAL + FUNDAMENTAL SWING ENGINE ---
+  let stage2 = { ready: false };
+  if (hasRealOhlc) {
+    const dayRange = Math.max(high - low, 0.01);
+    const isGreenClose = close > open;
+    const isFlatClose = Math.abs(close - open) / open < 0.002;
+    const openToClosePct = Number((((close - open) / open) * 100).toFixed(1));
+    const closePosPct = Math.round(Math.max(0, Math.min(100, ((close - low) / dayRange) * 100)));
+    const distFromHighPct = Number((((high - close) / high) * 100).toFixed(1));
+    const aboveVwap = vwap > 0 ? close >= vwap : null;
+
+    // 1. Candle Direction
+    const candleText = isFlatClose
+      ? `⚪ Flat / Doji Close (Close ${formatRupeeNum(close)} ≈ Open ${formatRupeeNum(open)})`
+      : (isGreenClose
+        ? `🟢 Bullish Green Close — Close (${formatRupeeNum(close)}) > Open (${formatRupeeNum(open)}), +${openToClosePct}%`
+        : `🔴 Bearish Red Close — Close (${formatRupeeNum(close)}) < Open (${formatRupeeNum(open)}), ${openToClosePct}%`);
+
+    // 2. High Proximity & VWAP check
+    const highPosLabel = closePosPct >= 75
+      ? "Day's High ke bahut paas band"
+      : (closePosPct >= 45 ? "Mid-to-Upper range mein band" : "Day's Low ke paas weak close");
+    const vwapLabel = aboveVwap === null
+      ? "VWAP data pending"
+      : (aboveVwap ? `VWAP (${formatRupeeNum(vwap)}) ke UPAR band ✅` : `VWAP (${formatRupeeNum(vwap)}) ke NEECHE band ⚠️`);
+    const highVwapText = `${highPosLabel} (High se ${distFromHighPct}% neeche • Range ${closePosPct}%) aur ${vwapLabel}`;
+
+    // 3. Volume & Delivery Strength
+    let volText = "";
+    if (deliveryPct !== null) {
+      const delTag = deliveryPct >= 50 ? "Strong Delivery Buying" : (deliveryPct >= 30 ? "Moderate Delivery" : "Low Delivery / Intraday Speculation");
+      volText = `Delivery ${deliveryPct}% (${delTag})${volume ? ` | Volume ${formatCompactVolume(volume)}` : ""}`;
+    } else if (volume !== null) {
+      const vrTag = volumeRatio !== null
+        ? (volumeRatio >= 1.4 ? `High Volume (${volumeRatio}x Avg)` : (volumeRatio >= 0.8 ? `Normal Volume (${volumeRatio}x Avg)` : `Low Volume (${volumeRatio}x Avg)`))
+        : (closePosPct >= 65 && isGreenClose ? "Strong Closing Accumulation" : "Active Listing Session Volume");
+      volText = `Volume ${formatCompactVolume(volume)} — ${vrTag} (Exact NSE Delivery % niche enter kar sakte hain)`;
+    } else {
+      volText = `Closing Buying Strength: ${closePosPct}% of Day Range (Exact Delivery % niche enter karke check karein)`;
+    }
+
+    // 4. Strict Data SL (slightly below Day's Low) & Strict Data Targets (Day's High + Day's Range & Fundamental Fair Value)
+    const strictSl = Math.max(1, Math.min(Math.round(low * 0.985), Math.floor(low - 0.5) || Math.max(1, Math.round(low) - 1)));
+    const rawFairVal = issuePrice > 0
+      ? (pe > 0 ? Math.round(issuePrice * Math.min(1.6, Math.max(1.12, indPe / pe))) : Math.round(issuePrice * 1.15))
+      : Math.round(high * 1.12);
+
+    const strongClose = isGreenClose && closePosPct >= 65 && aboveVwap !== false;
+    const weakClose = !isGreenClose && aboveVwap === false && closePosPct < 45;
+
+    const rangeTarget1 = Math.round(high + dayRange * (strongClose ? 0.75 : 0.5));
+    const rangeTarget2 = Math.round(high + dayRange * (strongClose ? 1.5 : 1.0));
+
+    let swingTarget1 = rawFairVal > high
+      ? Math.max(rangeTarget1, Math.round((rangeTarget1 + rawFairVal) / 2))
+      : rangeTarget1;
+    swingTarget1 = Math.max(swingTarget1, Math.ceil(high * 1.02), Math.ceil(close * 1.03), strictSl + 2);
+
+    let swingTarget2 = Math.max(
+      rangeTarget2,
+      rawFairVal > swingTarget1 ? rawFairVal : Math.ceil(swingTarget1 * 1.08),
+      swingTarget1 + Math.max(2, Math.round(dayRange * 0.75))
+    );
+
+    let swingSignalLabel = "🟡 Cautious Hold — VWAP & Day Low SL Track Karein";
+    let swingSignalClass = "sig-mod";
+    let holdGuide = "3–10 Days (Trail SL below Day Low)";
+    if (strongClose && (deliveryPct === null || deliveryPct >= 35)) {
+      swingSignalLabel = "🟢 Bullish Swing Hold (Strong 3:30 PM Close)";
+      swingSignalClass = "sig-bull";
+      holdGuide = qib >= 15 ? "15–45 Days (Anchor Lock-in se pehle review)" : "5–15 Days (Swing Momentum Hold)";
+    } else if (weakClose) {
+      swingSignalLabel = "🔴 Weak Close — Strict Day Low SL / Exit on Bounce";
+      swingSignalClass = "sig-over";
+      holdGuide = "0–3 Days (Day Low toote toh turant Exit)";
+    }
+
+    stage2 = {
+      ready: true,
+      swingSignalLabel,
+      swingSignalClass,
+      holdGuide,
+      candleText,
+      highVwapText,
+      volText,
+      strictSl,
+      swingTarget1,
+      swingTarget2,
+      dayRange: Number(dayRange.toFixed(2)),
+      fairVal: rawFairVal,
+      sessionDate: ov ? "User Entered 3:30 PM Data" : (mq && mq.sessionDate ? mq.sessionDate : "Latest Session")
+    };
+  }
+
+  return {
+    issuePrice,
+    qibDisplay,
+    niiDisplay,
+    freshPct,
+    pe,
+    indPe,
+    open, high, low, close, vwap, volume, volumeRatio, deliveryPct,
+    hasRealOpen,
+    hasRealOhlc,
+    sourceLabel: ov ? "Verified Manual Entry" : (mq ? `${mq.exchangeSymbol} • ${mq.source}` : "RHP + Live Subscription"),
+    stage1,
+    stage2
+  };
+}
+
+function buildPostListing2StageHtml(ipo, safeId) {
+  const data = computePostListing2Stage(ipo);
+  const s1 = data.stage1;
+  const s2 = data.stage2;
+  const ov = customPostListingOhlc[String(ipo.id)] || {};
+
+  const stage1Html = s1.ready ? `
+    <div class="pl-stage-box">
+      <div class="pl-stage-head">
+        <span class="pl-stage-title">1️⃣ Stage 1: Listing Day Morning Check</span>
+        <span class="pl-signal-pill ${s1.signalClass}">${escapeHtml(s1.signalLabel)}</span>
+      </div>
+      <div class="pl-sub-note">${escapeHtml(s1.signalReason)}</div>
+      <div class="target-sl-grid" style="margin-top:0;">
+        <div class="ts-box target">
+          <small>Intraday Target (${s1.volIsReal ? "VWAP + Volatility" : `Vol ~${s1.volPct}%`})</small>
+          <strong>₹${s1.intradayTarget.toLocaleString("en-IN")}</strong>
+        </div>
+        <div class="ts-box sl">
+          <small>Listing Day Intraday SL</small>
+          <strong>₹${s1.intradaySl.toLocaleString("en-IN")}</strong>
+        </div>
+      </div>
+    </div>
+  ` : `
+    <div class="pl-stage-box">
+      <div class="pl-stage-head">
+        <span class="pl-stage-title">1️⃣ Stage 1: Listing Day Morning Check</span>
+        <span class="pl-signal-pill sig-wait">⏳ Price Band / Pre-Open Pending</span>
+      </div>
+      <div class="pl-sub-note">Issue Price aur Pre-Open Listing Price aane par QIB, NII, Fresh Issue % aur P/E ke hisab se exact Morning Signal aur Intraday Target/SL dikhega.</div>
+    </div>
   `;
-  resBox.classList.remove("hidden");
+
+  const stage2Html = s2.ready ? `
+    <div class="pl-stage-box">
+      <div class="pl-stage-head">
+        <span class="pl-stage-title">2️⃣ Stage 2: 3:30 PM Close Swing Engine</span>
+        <span class="pl-signal-pill ${s2.swingSignalClass}">${escapeHtml(s2.swingSignalLabel)}</span>
+      </div>
+      <ul class="pl-check-list">
+        <li>${escapeHtml(s2.candleText)}</li>
+        <li>📍 ${escapeHtml(s2.highVwapText)}</li>
+        <li>📊 ${escapeHtml(s2.volText)}</li>
+      </ul>
+      <div class="kv-row" style="padding:4px 0;"><span class="kv-label">Swing Hold Plan</span><span class="kv-val">${escapeHtml(s2.holdGuide)}</span></div>
+      <div class="target-sl-grid" style="margin-top:8px;">
+        <div class="ts-box target">
+          <small>Swing Target 1 & Target 2 (High+Range & Fair Val)</small>
+          <strong>T1: ₹${s2.swingTarget1.toLocaleString("en-IN")}<br>T2: ₹${s2.swingTarget2.toLocaleString("en-IN")}</strong>
+        </div>
+        <div class="ts-box sl">
+          <small>Strict Data SL (Day Low ke Neeche)</small>
+          <strong>₹${s2.strictSl.toLocaleString("en-IN")}<br><span style="font-size:10.5px;font-weight:600;">Low: ${escapeHtml(formatRupeeNum(data.low))}</span></strong>
+        </div>
+      </div>
+    </div>
+  ` : `
+    <div class="pl-stage-box">
+      <div class="pl-stage-head">
+        <span class="pl-stage-title">2️⃣ Stage 2: 3:30 PM Close Swing Engine</span>
+        <span class="pl-signal-pill sig-wait">⏳ 3:30 PM Close Data Pending</span>
+      </div>
+      <div class="pl-sub-note">Andaze se koi Target/SL nahi dikhaya ja raha hai. Listing Day 3:30 PM close hote hi live NSE/BSE Open, High, Low, Close & VWAP automatically fetch ho jayenge — ya niche asli OHLC daalkar turant Swing Target & SL nikal sakte hain.</div>
+    </div>
+  `;
+
+  const proofLine1 = data.hasRealOhlc
+    ? `Open: ${formatRupeeNum(data.open)} | High: ${formatRupeeNum(data.high)} | Low: ${formatRupeeNum(data.low)} | Close: ${formatRupeeNum(data.close)}`
+    : (data.hasRealOpen
+      ? `Open: ${formatRupeeNum(data.open)} | High: Pending | Low: Pending | Close: ${data.close > 0 ? formatRupeeNum(data.close) : "Pending"}`
+      : `Open: Listing Pending | High: Pending | Low: Pending | Close: Pending`);
+  const proofLine2 = `VWAP: ${data.vwap > 0 ? formatRupeeNum(data.vwap) : "Pending"} | Day Range: ${data.hasRealOhlc ? formatRupeeNum(data.high - data.low) : "Pending"} | Vol: ${data.volume ? `${formatCompactVolume(data.volume)}${data.volumeRatio ? ` (${data.volumeRatio}x Avg)` : ""}` : (data.deliveryPct ? `Del ${data.deliveryPct}%` : "Pending")}`;
+  const proofLine3 = `Issue: ${data.issuePrice > 0 ? formatRupeeNum(data.issuePrice) : "TBA"} | QIB: ${data.qibDisplay} | NII: ${data.niiDisplay} | P/E: ${data.pe > 0 ? `${data.pe}x` : "N/A"} | Fresh: ${data.freshPct !== null ? `${data.freshPct}%` : "N/A"}`;
+
+  return `
+    <div class="section-card post-card" id="postListingCardBox">
+      <div class="section-heading">📈 Post-Listing Strategy (2-Stage Data Engine)</div>
+      ${stage1Html}
+      ${stage2Html}
+
+      <div class="pl-proof-box">
+        <div class="pl-proof-title">📋 Data Proof (${escapeHtml(data.sourceLabel)})</div>
+        <div class="pl-proof-line">1. ${escapeHtml(proofLine1)}</div>
+        <div class="pl-proof-line">2. ${escapeHtml(proofLine2)}</div>
+        <div class="pl-proof-line">3. ${escapeHtml(proofLine3)}</div>
+      </div>
+
+      <div class="calc-box">
+        <b style="font-size:12px;">🧮 Live Pre-Open / 3:30 PM OHLC Data Check</b>
+        <div class="pl-ohlc-grid">
+          <input type="number" step="0.05" id="plInOpen" value="${ov.open || (data.open || "")}" placeholder="Open (₹)">
+          <input type="number" step="0.05" id="plInHigh" value="${ov.high || (data.high || "")}" placeholder="High (₹)">
+          <input type="number" step="0.05" id="plInLow" value="${ov.low || (data.low || "")}" placeholder="Low (₹)">
+          <input type="number" step="0.05" id="plInClose" value="${ov.close || (data.close || "")}" placeholder="Close (₹)">
+          <input type="number" step="0.05" id="plInVwap" value="${ov.vwap || (data.vwap || "")}" placeholder="VWAP (₹)">
+          <input type="number" step="0.1" id="plInDel" value="${ov.deliveryPct || ""}" placeholder="Del % (Opt)">
+        </div>
+        <div class="pl-ohlc-actions">
+          <button class="pl-btn-apply" onclick="applyCustomPostListingOhlc('${safeId}')">Recalculate Stage 1 & 2</button>
+          ${ov.open || ov.close ? `<button class="pl-btn-reset" onclick="resetCustomPostListingOhlc('${safeId}')">Reset</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function applyCustomPostListingOhlc(id) {
+  const ipo = getAllIPOs().find(item => String(item.id) === String(id));
+  if (!ipo) return;
+  const open = parseFloat(document.getElementById("plInOpen")?.value) || 0;
+  const high = parseFloat(document.getElementById("plInHigh")?.value) || 0;
+  const low = parseFloat(document.getElementById("plInLow")?.value) || 0;
+  const close = parseFloat(document.getElementById("plInClose")?.value) || 0;
+  const vwap = parseFloat(document.getElementById("plInVwap")?.value) || 0;
+  const deliveryPct = parseFloat(document.getElementById("plInDel")?.value) || 0;
+  if (open <= 0 && close <= 0) {
+    showNotice("Kam se kam Open ya Close price (₹) daalein.");
+    return;
+  }
+  if (high > 0 && low > 0 && high < low) {
+    showNotice("Day's High, Day's Low se bada hona chahiye.");
+    return;
+  }
+  if (high > 0 && ((open > 0 && high < open) || (close > 0 && high < close))) {
+    showNotice("Day's High, Open aur Close dono se bada ya barabar hona chahiye.");
+    return;
+  }
+  if (low > 0 && ((open > 0 && low > open) || (close > 0 && low > close))) {
+    showNotice("Day's Low, Open aur Close dono se chhota ya barabar hona chahiye.");
+    return;
+  }
+  const cleanDel = deliveryPct > 0 ? Math.min(100, deliveryPct) : 0;
+  customPostListingOhlc[String(ipo.id)] = { open, high, low, close, vwap, deliveryPct: cleanDel };
+  const safeId = String(ipo.id).replace(/'/g, "\\'");
+  const box = document.getElementById("postListingCardBox");
+  if (box) box.outerHTML = buildPostListing2StageHtml(ipo, safeId);
+}
+
+function resetCustomPostListingOhlc(id) {
+  const ipo = getAllIPOs().find(item => String(item.id) === String(id));
+  if (!ipo) return;
+  delete customPostListingOhlc[String(ipo.id)];
+  const safeId = String(ipo.id).replace(/'/g, "\\'");
+  const box = document.getElementById("postListingCardBox");
+  if (box) box.outerHTML = buildPostListing2StageHtml(ipo, safeId);
 }
 
 function buildLotCalculatorHtml(ipo, safeId) {
@@ -2027,8 +3127,8 @@ function buildLotCalculatorHtml(ipo, safeId) {
   if (issuePrice <= 0 || lotSize <= 1) return "";
 
   const perLotAmt = Math.round(issuePrice * lotSize);
-  const gmpRs = Number(ipo.gmpRs) || 0;
-  const gmpPct = Number(ipo.gmpPct) || (issuePrice > 0 && gmpRs ? +((gmpRs / issuePrice) * 100).toFixed(1) : 0);
+  const gmpRs = Number(ipo.gmp ?? ipo.gmpRs ?? 0) || 0;
+  const gmpPct = Number(ipo.gmpPercent ?? ipo.gmpPct ?? 0) || (issuePrice > 0 && gmpRs ? +((gmpRs / issuePrice) * 100).toFixed(1) : 0);
   const isSme = ipo.category === "sme";
   const maxRetailLots = isSme ? 1 : Math.max(1, Math.floor(200000 / perLotAmt));
   const sHniLots = isSme ? 2 : Math.max(maxRetailLots + 1, Math.ceil(200001 / perLotAmt));
@@ -2066,7 +3166,7 @@ function buildLotCalculatorHtml(ipo, safeId) {
           <strong id="lotCalcInvest">₹${initInvest.toLocaleString("en-IN")}</strong>
         </div>
         <div class="lot-summary-box">
-          <small>Est. Listing Profit (GMP ₹${gmpRs})</small>
+          <small>Est. Listing Profit ${gmpRs !== 0 ? `(GMP ₹${gmpRs})` : "(GMP Awaited)"}</small>
           <strong id="lotCalcProfit" style="color:${profitColor};">${profitText}</strong>
         </div>
       </div>
@@ -2193,7 +3293,7 @@ function closePopupOverlay() {
   }
 }
 
-const BUNDLED_APK_VERSION = "v1.3";
+const BUNDLED_APK_VERSION = "v1.4";
 
 function normalizeVersionParts(ver) {
   const clean = String(ver || "1.0").trim().replace(/^v/i, "");
@@ -3453,7 +4553,8 @@ function openSettingsModal() {
           <select onchange="saveAppSetting('defaultTab', this.value)">
             <option value="live" ${appSettings.defaultTab === "live" ? "selected" : ""}>Live IPOs</option>
             <option value="upcoming" ${appSettings.defaultTab === "upcoming" ? "selected" : ""}>Upcoming IPOs</option>
-            <option value="closed" ${appSettings.defaultTab === "closed" ? "selected" : ""}>Closed / Listed IPOs</option>
+            <option value="closed" ${appSettings.defaultTab === "closed" ? "selected" : ""}>Closed (Allotment / Listing)</option>
+            <option value="listed" ${appSettings.defaultTab === "listed" ? "selected" : ""}>Listed IPOs</option>
           </select>
         </div>
       </div>
@@ -3868,7 +4969,17 @@ window.__hdHandleAndroidBack = function () {
 
 // APPLY SAVED DEFAULT CATEGORY & TAB CHIPS + INITIAL RENDER + AUTO LIVE SYNC
 if (Array.isArray(remoteIPOs) && remoteIPOs.length > 0) {
-  remoteIPOs.forEach((item) => { try { runAutoAnalyst(item); } catch (_) {} });
+  remoteIPOs.forEach((item) => {
+    try {
+      if (item.industryPe === 26) item.industryPe = 0;
+      if (item.smartMoney && (item.allotmentIso || item.listingIso)) {
+        const locks = computeAnchorLockInDates(item.allotmentIso, item.listingIso, item.smartMoney.anchorLockIn30, item.smartMoney.anchorLockIn90);
+        item.smartMoney.anchorLockIn30 = locks.lock30;
+        item.smartMoney.anchorLockIn90 = locks.lock90;
+      }
+      runAutoAnalyst(item);
+    } catch (_) {}
+  });
 }
 chips.forEach((c) => c.classList.toggle("active", (c.dataset.category || "all") === currentCategory));
 tabs.forEach((t) => t.classList.toggle("active", (t.dataset.tab || "live") === currentTab));

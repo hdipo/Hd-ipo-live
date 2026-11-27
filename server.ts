@@ -484,6 +484,7 @@ interface CardMetaItem {
   priceBand: string;
   openIso: string;
   closeIso: string;
+  allotmentIso?: string;
   listingIso: string;
   pe: number;
   upcomingTier?: 'confirmed' | 'shareholder' | 'sebi_approved' | '';
@@ -703,6 +704,7 @@ async function getHdIpoCardsMeta(forceRefresh = false): Promise<CardMetaItem[]> 
     const peVal = parseNumberOrNull(row['~P/E']) ?? 0;
     const openIso = toIsoDateOnly(row['~Srt_Open']);
     const closeIso = toIsoDateOnly(row['~Srt_Close']);
+    const allotmentIso = toIsoDateOnly(row['~Srt_BoA_Dt'] || row['~Str_BoA_Dt'] || row['BoA Dt'] || row['~BoA_Dt']);
     const listingIso = toIsoDateOnly(row['~Str_Listing']);
     const igCat = String(row['~IPO_Category'] || '').toLowerCase();
     const igBoard: 'mainboard' | 'sme' = igCat.includes('sme') ? 'sme' : 'mainboard';
@@ -737,6 +739,7 @@ async function getHdIpoCardsMeta(forceRefresh = false): Promise<CardMetaItem[]> 
       if (peVal > 0) existing.pe = peVal;
       if (openIso && !existing.openIso) existing.openIso = openIso;
       if (closeIso && !existing.closeIso) existing.closeIso = closeIso;
+      if (allotmentIso && !existing.allotmentIso) existing.allotmentIso = allotmentIso;
       if (listingIso && !existing.listingIso) existing.listingIso = listingIso;
       if (listedAtVal !== null && existing.listingOpenPrice === null) {
         existing.listingOpenPrice = listedAtVal;
@@ -779,6 +782,7 @@ async function getHdIpoCardsMeta(forceRefresh = false): Promise<CardMetaItem[]> 
         priceBand: row['Price (₹)'] ? `₹${String(row['Price (₹)']).trim()}` : '',
         openIso,
         closeIso,
+        allotmentIso,
         listingIso,
         pe: peVal,
         upcomingTier: igStatus === 'upcoming' && openIso ? 'confirmed' : '',
@@ -1007,7 +1011,7 @@ async function startServer() {
     }
   };
 
-  const HOSTED_APK_VERSION = 'v1.3';
+  const HOSTED_APK_VERSION = 'v1.4';
 
   app.get('/api/hdipo/apk-status', (_req, res) => {
     const localApk = findLocalBaseApk();
@@ -1227,6 +1231,239 @@ async function startServer() {
         found: false,
         error: 'Financial data load nahi ho saka. Thodi der baad dobara try karein.',
       });
+    }
+  });
+
+  // Live NSE/BSE OHLCV + Intraday 5m VWAP + Volume Strength for 2-Stage Post-Listing Strategy
+  const marketQuoteCache = new Map<string, { fetchedAt: number; data: Record<string, unknown> }>();
+  const MARKET_QUOTE_TTL_MS = 60 * 1000;
+
+  async function resolveIndianYahooSymbol(symbol: string, name: string, board: string): Promise<string[]> {
+    const candidates: string[] = [];
+    const cleanSym = symbol.toUpperCase().replace(/[^A-Z0-9&-]/g, '').trim();
+    const prefSuffix = board === 'sme' ? ['.NS', '.BO'] : ['.NS', '.BO'];
+    if (cleanSym && cleanSym.length >= 2 && cleanSym.length <= 20) {
+      for (const sfx of prefSuffix) candidates.push(`${cleanSym}${sfx}`);
+    }
+    const cleanQuery = name
+      .replace(/\b(ipo|limited|ltd\.?|india|private|pvt\.?|sme)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleanQuery.length >= 3) {
+      try {
+        const searchUrl = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(cleanQuery)}&quotesCount=6&newsCount=0`;
+        const sr = await fetch(searchUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; HDIPO/1.4)' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (sr.ok) {
+          const sj = (await sr.json()) as {
+            quotes?: Array<{ symbol?: string; exchange?: string; quoteType?: string; shortname?: string }>;
+          };
+          const indian = (sj.quotes || []).filter(
+            (q) =>
+              q.symbol &&
+              (q.symbol.endsWith('.NS') || q.symbol.endsWith('.BO')) &&
+              (!q.quoteType || q.quoteType === 'EQUITY')
+          );
+          for (const q of indian) {
+            if (q.symbol && !candidates.includes(q.symbol)) candidates.push(q.symbol);
+          }
+        }
+      } catch {
+        // ignore search failure and try direct symbol candidates
+      }
+    }
+    return candidates.slice(0, 4);
+  }
+
+  async function fetchYahooQuoteBundle(ticker: string, listingIso: string): Promise<Record<string, unknown> | null> {
+    const headers = { 'User-Agent': 'Mozilla/5.0 (compatible; HDIPO/1.4)' };
+    const [intraRes, dailyRes] = await Promise.all([
+      fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=5m&range=1d`, {
+        headers,
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => null),
+      fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1mo`, {
+        headers,
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => null),
+    ]);
+
+    let intraJson: any = null;
+    let dailyJson: any = null;
+    if (intraRes && intraRes.ok) intraJson = await intraRes.json().catch(() => null);
+    if (dailyRes && dailyRes.ok) dailyJson = await dailyRes.json().catch(() => null);
+
+    const intraResult = intraJson?.chart?.result?.[0];
+    const dailyResult = dailyJson?.chart?.result?.[0];
+    if (!intraResult && !dailyResult) return null;
+
+    // 1. Intraday 5m true VWAP + session OHLCV
+    let vwap: number | null = null;
+    let open: number | null = null;
+    let high: number | null = null;
+    let low: number | null = null;
+    let close: number | null = null;
+    let volume: number | null = null;
+    let sessionDate = '';
+
+    if (intraResult) {
+      const meta = intraResult.meta || {};
+      const q = intraResult.indicators?.quote?.[0] || {};
+      const ts: number[] = Array.isArray(intraResult.timestamp) ? intraResult.timestamp : [];
+      let pvSum = 0;
+      let volSum = 0;
+      let firstOpen: number | null = null;
+      let lastClose: number | null = null;
+      let maxH: number | null = null;
+      let minL: number | null = null;
+
+      for (let i = 0; i < ts.length; i++) {
+        const o = q.open?.[i];
+        const h = q.high?.[i];
+        const l = q.low?.[i];
+        const c = q.close?.[i];
+        const v = q.volume?.[i];
+        if (firstOpen === null && typeof o === 'number' && Number.isFinite(o) && o > 0) firstOpen = o;
+        if (typeof h === 'number' && Number.isFinite(h) && h > 0) maxH = maxH === null ? h : Math.max(maxH, h);
+        if (typeof l === 'number' && Number.isFinite(l) && l > 0) minL = minL === null ? l : Math.min(minL, l);
+        if (typeof c === 'number' && Number.isFinite(c) && c > 0) lastClose = c;
+        if (
+          typeof h === 'number' &&
+          typeof l === 'number' &&
+          typeof c === 'number' &&
+          typeof v === 'number' &&
+          v > 0
+        ) {
+          pvSum += ((h + l + c) / 3) * v;
+          volSum += v;
+        }
+      }
+      if (volSum > 0) vwap = Number((pvSum / volSum).toFixed(2));
+      open = firstOpen ?? (typeof meta.chartPreviousClose === 'number' ? meta.chartPreviousClose : null);
+      high = typeof meta.regularMarketDayHigh === 'number' && meta.regularMarketDayHigh > 0 ? meta.regularMarketDayHigh : maxH;
+      low = typeof meta.regularMarketDayLow === 'number' && meta.regularMarketDayLow > 0 ? meta.regularMarketDayLow : minL;
+      close = typeof meta.regularMarketPrice === 'number' && meta.regularMarketPrice > 0 ? meta.regularMarketPrice : lastClose;
+      volume = typeof meta.regularMarketVolume === 'number' && meta.regularMarketVolume > 0 ? meta.regularMarketVolume : (volSum > 0 ? volSum : null);
+      if (ts.length > 0) {
+        sessionDate = new Date(ts[ts.length - 1] * 1000 + 5.5 * 3600000).toISOString().slice(0, 10);
+      }
+    }
+
+    // 2. Daily 1mo candles -> avgVolume, fallback OHLC, and listing day candle if available
+    let avgVolume: number | null = null;
+    let listingDayOhlc: Record<string, unknown> | null = null;
+    if (dailyResult) {
+      const dq = dailyResult.indicators?.quote?.[0] || {};
+      const dts: number[] = Array.isArray(dailyResult.timestamp) ? dailyResult.timestamp : [];
+      const validVols: number[] = [];
+      let lastValidIdx = -1;
+
+      for (let i = 0; i < dts.length; i++) {
+        const o = dq.open?.[i];
+        const h = dq.high?.[i];
+        const l = dq.low?.[i];
+        const c = dq.close?.[i];
+        const v = dq.volume?.[i];
+        if (typeof o === 'number' && typeof h === 'number' && typeof l === 'number' && typeof c === 'number' && o > 0 && h > 0 && l > 0 && c > 0) {
+          lastValidIdx = i;
+          if (typeof v === 'number' && v > 0) validVols.push(v);
+          const dIso = new Date(dts[i] * 1000 + 5.5 * 3600000).toISOString().slice(0, 10);
+          if (listingIso && dIso === listingIso) {
+            listingDayOhlc = {
+              date: dIso,
+              open: Number(o.toFixed(2)),
+              high: Number(h.toFixed(2)),
+              low: Number(l.toFixed(2)),
+              close: Number(c.toFixed(2)),
+              volume: typeof v === 'number' && v > 0 ? Math.round(v) : null,
+            };
+          }
+        }
+      }
+      if (validVols.length >= 2) {
+        const prior = validVols.slice(0, -1);
+        avgVolume = Math.round(prior.reduce((a, b) => a + b, 0) / prior.length);
+      } else if (validVols.length === 1) {
+        avgVolume = Math.round(validVols[0]);
+      }
+
+      if (lastValidIdx >= 0 && (open === null || high === null || low === null || close === null)) {
+        open = open ?? Number(dq.open[lastValidIdx].toFixed(2));
+        high = high ?? Number(dq.high[lastValidIdx].toFixed(2));
+        low = low ?? Number(dq.low[lastValidIdx].toFixed(2));
+        close = close ?? Number(dq.close[lastValidIdx].toFixed(2));
+        if (volume === null && typeof dq.volume?.[lastValidIdx] === 'number') {
+          volume = Math.round(dq.volume[lastValidIdx]);
+        }
+        if (!sessionDate) {
+          sessionDate = new Date(dts[lastValidIdx] * 1000 + 5.5 * 3600000).toISOString().slice(0, 10);
+        }
+      }
+    }
+
+    if (open === null || high === null || low === null || close === null) return null;
+    const roundedOpen = Number(open.toFixed(2));
+    const roundedHigh = Number(high.toFixed(2));
+    const roundedLow = Number(low.toFixed(2));
+    const roundedClose = Number(close.toFixed(2));
+    const effectiveVwap = vwap ?? Number(((roundedHigh + roundedLow + roundedClose) / 3).toFixed(2));
+    const volumeRatio =
+      volume && avgVolume && avgVolume > 0 ? Number((volume / avgVolume).toFixed(2)) : null;
+
+    return {
+      found: true,
+      exchangeSymbol: ticker,
+      open: roundedOpen,
+      high: roundedHigh,
+      low: roundedLow,
+      close: roundedClose,
+      vwap: effectiveVwap,
+      vwapExact: vwap !== null,
+      volume: volume ? Math.round(volume) : null,
+      avgVolume,
+      volumeRatio,
+      sessionDate,
+      listingDayOhlc,
+      source: ticker.endsWith('.BO') ? 'BSE Live OHLCV' : 'NSE Live OHLCV',
+    };
+  }
+
+  app.get('/api/hdipo/market-quote', async (req, res) => {
+    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().slice(0, 24) : '';
+    const name = typeof req.query.name === 'string' ? req.query.name.trim().slice(0, 100) : '';
+    const board = typeof req.query.board === 'string' ? req.query.board.trim().toLowerCase() : 'mainboard';
+    const listingIso = typeof req.query.listingIso === 'string' ? req.query.listingIso.trim().slice(0, 10) : '';
+
+    if (!symbol && !name) {
+      res.status(400).json({ found: false, error: 'Missing symbol or name' });
+      return;
+    }
+
+    const cacheKey = `${symbol.toUpperCase()}|${name.toLowerCase()}|${listingIso}`;
+    const cached = marketQuoteCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < MARKET_QUOTE_TTL_MS) {
+      res.json(cached.data);
+      return;
+    }
+
+    try {
+      const tickers = await resolveIndianYahooSymbol(symbol, name, board);
+      for (const ticker of tickers) {
+        const quote = await fetchYahooQuoteBundle(ticker, listingIso);
+        if (quote && quote.found) {
+          marketQuoteCache.set(cacheKey, { fetchedAt: Date.now(), data: quote });
+          res.json(quote);
+          return;
+        }
+      }
+      const notFound = { found: false };
+      marketQuoteCache.set(cacheKey, { fetchedAt: Date.now(), data: notFound });
+      res.json(notFound);
+    } catch (err) {
+      console.error('HD IPO market-quote error:', err);
+      res.json({ found: false });
     }
   });
 
