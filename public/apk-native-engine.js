@@ -61,14 +61,28 @@
     const FIRESTORE_APP_CONFIG_URL =
       "https://firestore.googleapis.com/v1/projects/brilliant-spider-391ww/databases/ai-studio-191c3477-6537-4a80-991c-8f51853b2a93/documents/hd_config/app";
 
+    const NATIVE_BUNDLED_VERSION = "v1.5";
+    const nativeVerCmp = function (a, b) {
+      const pa = String(a || "1.0").replace(/^v/i, "").split(/[^0-9]+/).filter(Boolean).map(Number);
+      const pb = String(b || "1.0").replace(/^v/i, "").split(/[^0-9]+/).filter(Boolean).map(Number);
+      const len = Math.max(pa.length, pb.length);
+      for (let i = 0; i < len; i++) {
+        const na = pa[i] || 0, nb = pb[i] || 0;
+        if (na > nb) return 1;
+        if (na < nb) return -1;
+      }
+      return 0;
+    };
+
     const readInstalledApkVersion = function () {
+      let manifestVer = NATIVE_BUNDLED_VERSION;
       try {
         if (window.HdAndroid && typeof window.HdAndroid.getAppVersionName === "function") {
           const v = String(window.HdAndroid.getAppVersionName() || "").trim();
-          if (v) return /^v/i.test(v) ? v : "v" + v;
+          if (v) manifestVer = /^v/i.test(v) ? v : "v" + v;
         }
       } catch (_) {}
-      return "v1.4";
+      return nativeVerCmp(NATIVE_BUNDLED_VERSION, manifestVer) >= 0 ? NATIVE_BUNDLED_VERSION : manifestVer;
     };
 
     const nativeConfigState = {
@@ -78,7 +92,9 @@
       loaded: false,
     };
 
+    let lastNativeConfigFetchMs = 0;
     const fetchFirestoreAppConfig = async function () {
+      lastNativeConfigFetchMs = Date.now();
       try {
         const url = FIRESTORE_APP_CONFIG_URL + "?t=" + Date.now();
         let text = "";
@@ -96,18 +112,7 @@
           const appVersion = String((f.appVersion && f.appVersion.stringValue) || "").trim().slice(0, 30);
           const updateNotes = String((f.updateNotes && f.updateNotes.stringValue) || "").trim().slice(0, 240);
           const installedVer = readInstalledApkVersion();
-          const verCmp = function (a, b) {
-            const pa = String(a || "1.0").replace(/^v/i, "").split(/[^0-9]+/).filter(Boolean).map(Number);
-            const pb = String(b || "1.0").replace(/^v/i, "").split(/[^0-9]+/).filter(Boolean).map(Number);
-            const len = Math.max(pa.length, pb.length);
-            for (let i = 0; i < len; i++) {
-              const na = pa[i] || 0, nb = pb[i] || 0;
-              if (na > nb) return 1;
-              if (na < nb) return -1;
-            }
-            return 0;
-          };
-          nativeConfigState.appVersion = (appVersion && verCmp(appVersion, installedVer) > 0) ? appVersion : installedVer;
+          nativeConfigState.appVersion = (appVersion && nativeVerCmp(appVersion, installedVer) > 0) ? appVersion : installedVer;
           nativeConfigState.apkUrl = apkUrl;
           nativeConfigState.updateNotes = updateNotes;
           nativeConfigState.loaded = true;
@@ -119,8 +124,9 @@
         try {
           const saved = JSON.parse(localStorage.getItem("hdCachedRemoteConfig") || "null");
           if (saved && saved.appVersion) {
+            const installedVer = readInstalledApkVersion();
             nativeConfigState.apkUrl = saved.apkUrl || "";
-            nativeConfigState.appVersion = saved.appVersion;
+            nativeConfigState.appVersion = nativeVerCmp(saved.appVersion, installedVer) > 0 ? saved.appVersion : installedVer;
             nativeConfigState.updateNotes = saved.updateNotes || "";
             nativeConfigState.loaded = true;
           }
@@ -129,6 +135,18 @@
       window.dispatchEvent(new CustomEvent("hd-config-loaded", { detail: nativeConfigState }));
       return nativeConfigState;
     };
+
+    // Re-check for major updates automatically when returning to the app or every 15 minutes
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible" && Date.now() - lastNativeConfigFetchMs > 5 * 60 * 1000) {
+        fetchFirestoreAppConfig();
+      }
+    });
+    setInterval(function () {
+      if (document.visibilityState === "visible") {
+        fetchFirestoreAppConfig();
+      }
+    }, 15 * 60 * 1000);
 
     if (!window.hdAuth) {
       window.hdAuth = {
@@ -1614,8 +1632,9 @@
     if (cached && Date.now() - cached.fetchedAt < 60000) return cached.data;
 
     const candidates = [];
+    const prefSuffix = String(board || "").toLowerCase() === "sme" ? ["-SM.NS", ".NS", ".BO"] : [".NS", ".BO", "-SM.NS"];
     if (cleanSym && cleanSym.length >= 2 && cleanSym.length <= 20) {
-      candidates.push(cleanSym + ".NS", cleanSym + ".BO");
+      prefSuffix.forEach((sfx) => candidates.push(cleanSym + sfx));
     }
     const cleanQuery = cleanName
       .replace(/\b(ipo|limited|ltd\.?|india|private|pvt\.?|sme)\b/gi, " ")
@@ -1636,7 +1655,7 @@
       } catch (_) {}
     }
 
-    for (let ci = 0; ci < Math.min(4, candidates.length); ci++) {
+    for (let ci = 0; ci < Math.min(6, candidates.length); ci++) {
       const ticker = candidates[ci];
       try {
         const [intraTxt, dailyTxt] = await Promise.all([

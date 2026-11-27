@@ -1364,11 +1364,13 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
       if (prev.marketQuote && prev.marketQuote.found) {
         mapped.marketQuote = prev.marketQuote;
         mapped.marketQuoteLoaded = true;
+        mapped.marketQuoteFetchedAt = prev.marketQuoteFetchedAt || Date.now();
         if (prev.marketQuote.close > 0 && (!mapped.currPrice || prev.marketQuote.source)) {
           mapped.currPrice = Number(prev.marketQuote.close);
         }
-        if (prev.marketQuote.open > 0 && !mapped.listPrice) {
-          mapped.listPrice = Number(prev.marketQuote.open);
+        const prevListOpen = Number(prev.marketQuote.listingDayOhlc?.open || 0) || Number(prev.marketQuote.open || 0);
+        if (prevListOpen > 0 && !mapped.listPrice) {
+          mapped.listPrice = prevListOpen;
         }
         changed = true;
       }
@@ -1554,6 +1556,7 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
       saveRemoteIposCache();
       evaluateAllPriceAlerts(remoteIPOs);
       renderCurrentPage();
+      hydrateMissingListedPrices();
       prewarmLiveIpoFinancials();
       if (manualClick) showNotice(`Live Sync Complete! ${equityOnly.length} IPOs (Live, Upcoming & Closed updated).`);
     }
@@ -1562,6 +1565,88 @@ async function syncLiveData(manualClick = false, silentAuto = false) {
   } finally {
     isSyncingLive = false;
     if (btn) btn.innerHTML = `<span class="dot"></span> SYNC`;
+  }
+}
+
+let isHydratingListedPrices = false;
+async function hydrateMissingListedPrices() {
+  if (isHydratingListedPrices || !Array.isArray(remoteIPOs) || !remoteIPOs.length) return;
+  const todayIso = getTodayIstIso();
+  const nowMs = Date.now();
+
+  const listedAll = remoteIPOs.filter((x) => {
+    if (!x) return false;
+    const lc = getIpoLifecycleInfo(x, todayIso);
+    return lc.stage === "listed";
+  });
+  if (!listedAll.length) return;
+
+  // Priority 1: Listed IPOs missing listPrice or currPrice (e.g., today's newly listed IPOs)
+  const missingPrice = listedAll.filter(
+    (x) => (!(Number(x.listPrice) > 0) || !(Number(x.currPrice) > 0)) && (!x.marketQuoteFetchedAt || nowMs - x.marketQuoteFetchedAt > 60000)
+  );
+  // Priority 2: Most recently listed IPOs for fresh live Current Price during/after market
+  const recentListed = listedAll
+    .filter((x) => (!x.marketQuoteFetchedAt || nowMs - x.marketQuoteFetchedAt > 90000))
+    .slice(0, 6);
+
+  const seen = new Set();
+  const queue = [];
+  for (const item of [...missingPrice.slice(0, 8), ...recentListed]) {
+    const key = String(item.id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queue.push(item);
+    if (queue.length >= 10) break;
+  }
+  if (!queue.length) return;
+
+  isHydratingListedPrices = true;
+  try {
+    let anyUpdated = false;
+    for (let i = 0; i < queue.length; i += 4) {
+      const batch = queue.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (ipo) => {
+          try {
+            const q = await fetchMarketQuoteUnified(ipo);
+            ipo.marketQuoteLoaded = true;
+            ipo.marketQuoteFetchedAt = Date.now();
+            if (q && q.found) {
+              ipo.marketQuote = q;
+              const listingOpen = Number(q.listingDayOhlc?.open || 0) || Number(q.open || 0);
+              if (listingOpen > 0 && !(Number(ipo.listPrice) > 0)) {
+                ipo.listPrice = listingOpen;
+              }
+              if (Number(q.close) > 0) {
+                ipo.currPrice = Number(q.close);
+              }
+              if (ipo.issuePrice > 0) {
+                if (ipo.listPrice > 0) ipo.listingGainPct = +(((ipo.listPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
+                if (ipo.currPrice > 0) ipo.currGainPct = +(((ipo.currPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
+                if (ipo.listingGainPct != null || ipo.currGainPct != null) {
+                  ipo.actualListingGain = ipo.listingGainPct != null ? ipo.listingGainPct : ipo.currGainPct;
+                }
+              }
+              runAutoAnalyst(ipo);
+              evaluatePriceAlertsForIpo(ipo);
+              anyUpdated = true;
+              if (activeAnalysisIpoId === String(ipo.id)) {
+                drawModal(ipo, false);
+              }
+            }
+          } catch (_) {
+            ipo.marketQuoteFetchedAt = Date.now();
+          }
+        })
+      );
+      if (anyUpdated) {
+        saveRemoteIposCache();
+        renderCurrentPage();
+      }
+    }
+  } finally {
+    isHydratingListedPrices = false;
   }
 }
 
@@ -1744,23 +1829,24 @@ function renderIPOs() {
   const shown = filtered.slice(0, visibleIpoLimit);
   const showBanner = !isStandaloneApp && !sessionStorage.getItem("hdInstallBannerDismissed");
   const cfg = getAppConfigSafe();
-  const verLabel = cfg.appVersion || "v1.2";
+  const verLabel = cfg.appVersion || BUNDLED_APK_VERSION;
   const localVerLabel = getLocalAppVersion(verLabel);
-  const hasNativeUpdateAvailable = Boolean(
-    isStandaloneApp &&
+  const updateAvailableNow = Boolean(
     cfg.loaded &&
-    hasAnyApkAvailable(cfg) &&
-    compareAppVersions(verLabel, localVerLabel) > 0
+    compareAppVersions(verLabel, localVerLabel) > 0 &&
+    (!isNativeApkRuntime || hasAnyApkAvailable(cfg))
   );
+  const isMajorUpdateNow = updateAvailableNow && isMajorAppUpdate(verLabel, localVerLabel, cfg.updateNotes, cfg.isMajor);
+  const cleanNotesBanner = cleanUpdateNotesDisplay(cfg.updateNotes);
   const bannerShareSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>`;
-  const installBannerHtml = hasNativeUpdateAvailable ? `
-    <div class="install-banner" style="background:linear-gradient(135deg,#eff6ff,#dbeafe);border-color:#93c5fd;">
+  const installBannerHtml = updateAvailableNow ? `
+    <div class="install-banner" style="background:${isMajorUpdateNow ? "linear-gradient(135deg,#fef2f2,#eff6ff)" : "linear-gradient(135deg,#eff6ff,#dbeafe)"};border-color:${isMajorUpdateNow ? "#93c5fd" : "#93c5fd"};">
       <div class="install-banner-left">
-        <b style="color:#1e3a8a;">Update Available (${escapeHtml(verLabel)})</b>
-        <small style="color:#1d4ed8;">${escapeHtml(cfg.updateNotes || "New features & improvements ready")}</small>
+        <b style="color:#1e3a8a;">${isMajorUpdateNow ? "🚀 Major Update Available" : "🔔 Update Available"} (${escapeHtml(verLabel)})</b>
+        <small style="color:#1d4ed8;">${escapeHtml(cleanNotesBanner || "New live features & improvements ready")}</small>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-        <button class="btn-analyze" style="background:#15803d;" onclick="openUpdatePopup(false)">Update</button>
+        <button class="btn-analyze" style="background:#15803d;" onclick="openUpdatePopup(false)">Update Now</button>
       </div>
     </div>
   ` : (showBanner ? `
@@ -1904,7 +1990,7 @@ function buildIPOCard(ipo) {
   const minInvestSub = ipo.lotSize && ipo.lotSize > 1 ? ` (${ipo.lotSize} sh)` : "";
 
   const lc = getIpoLifecycleInfo(ipo, getTodayIstIso());
-  const isListedClosed = (lc.stage === "listed" || ipo.status === "closed") && (Number(ipo.listPrice) > 0 || Number(ipo.currPrice) > 0);
+  const isListedClosed = lc.stage === "listed" || (ipo.status === "closed" && (Number(ipo.listPrice) > 0 || Number(ipo.currPrice) > 0));
   const mktOpen = isIndianMarketOpenNow();
 
   let cardGridHtml = "";
@@ -1923,6 +2009,7 @@ function buildIPOCard(ipo) {
     const cmpLabelHtml = mktOpen
       ? `<span class="live-mkt-dot"></span>Current Price`
       : `Closing Price`;
+    const pendingPriceText = !ipo.marketQuoteLoaded ? "Syncing..." : "—";
 
     cardGridHtml = `
       <div class="card-grid">
@@ -1932,12 +2019,12 @@ function buildIPOCard(ipo) {
         </div>
         <div>
           <div class="metric-label">Listing Price</div>
-          <div class="metric-val metric-val-lg ${lp > 0 ? lpTone : ""}">${lp > 0 ? escapeHtml(formatPriceRupee(lp)) : "—"}</div>
+          <div class="metric-val metric-val-lg ${lp > 0 ? lpTone : ""}">${lp > 0 ? escapeHtml(formatPriceRupee(lp)) : pendingPriceText}</div>
           ${lp > 0 && lpPct != null ? `<span class="metric-pct-sub ${lpTone}">${escapeHtml(formatSignedPct(lpPct))}</span>` : ""}
         </div>
         <div>
           <div class="metric-label metric-label-inline">${cmpLabelHtml}</div>
-          <div class="metric-val metric-val-lg ${cp > 0 ? cpTone : ""}">${cp > 0 ? escapeHtml(formatPriceRupee(cp)) : "—"}</div>
+          <div class="metric-val metric-val-lg ${cp > 0 ? cpTone : ""}">${cp > 0 ? escapeHtml(formatPriceRupee(cp)) : pendingPriceText}</div>
           ${cp > 0 && cpPct != null ? `<span class="metric-pct-sub ${cpTone}">${escapeHtml(formatSignedPct(cpPct))}</span>` : ""}
         </div>
       </div>
@@ -2630,10 +2717,12 @@ async function openAnalysis(id) {
 
     if (shouldFetchQuote) {
       ipo.marketQuoteLoaded = true;
+      ipo.marketQuoteFetchedAt = Date.now();
       if (quoteData && quoteData.found) {
         ipo.marketQuote = quoteData;
         if (quoteData.close > 0 && (!ipo.currPrice || quoteData.source)) ipo.currPrice = Number(quoteData.close);
-        if (quoteData.open > 0 && !ipo.listPrice) ipo.listPrice = Number(quoteData.open);
+        const qListOpen = Number(quoteData.listingDayOhlc?.open || 0) || Number(quoteData.open || 0);
+        if (qListOpen > 0 && !ipo.listPrice) ipo.listPrice = qListOpen;
         if (ipo.issuePrice > 0) {
           if (ipo.listPrice > 0) ipo.listingGainPct = +(((ipo.listPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
           if (ipo.currPrice > 0) ipo.currGainPct = +(((ipo.currPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(2);
@@ -2880,18 +2969,43 @@ function drawModal(ipo, isLoading) {
   ].filter(Boolean).join(" | ") || "N/A";
 
   const unlocked = hasAdvanceUnlocked();
+  const modalLc = getIpoLifecycleInfo(ipo, getTodayIstIso());
   const modalMktOpen = isIndianMarketOpenNow();
   const modalListPrice = Number(ipo.listPrice) || 0;
   const modalListPct = ipo.listingGainPct != null && Number.isFinite(Number(ipo.listingGainPct))
     ? Number(ipo.listingGainPct)
     : (modalListPrice > 0 && ipo.issuePrice > 0 ? +(((modalListPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(1) : null);
-  const modalCurrPrice = Number(ipo.currPrice) || 0;
+  const modalCurrPrice = Number(ipo.currPrice) || modalListPrice;
   const modalCurrPct = ipo.currGainPct != null && Number.isFinite(Number(ipo.currGainPct))
     ? Number(ipo.currGainPct)
     : (modalCurrPrice > 0 && ipo.issuePrice > 0 ? +(((modalCurrPrice - ipo.issuePrice) / ipo.issuePrice) * 100).toFixed(1) : modalListPct);
+  const modalListTone = modalListPct != null ? (modalListPct >= 0 ? "gmp-green" : "gmp-red") : "";
+  const modalCurrTone = modalCurrPct != null ? (modalCurrPct >= 0 ? "gmp-green" : "gmp-red") : "";
+  const modalOfferClean = formatOfferPriceClean(ipo.priceBand, ipo.issuePrice);
+  const modalOfferLabel = modalOfferClean === "TBA" ? "TBA" : `₹${modalOfferClean}`;
+  const modalPendingTxt = !ipo.marketQuoteLoaded ? "Syncing..." : "N/A";
+  const showModalPriceStrip = modalLc.stage === "listed" || modalListPrice > 0 || modalCurrPrice > 0;
+  const modalHeroPriceStripHtml = showModalPriceStrip ? `
+    <div class="modal-price-strip">
+      <div class="mps-box">
+        <small>Offer Price</small>
+        <strong>${escapeHtml(modalOfferLabel)}</strong>
+      </div>
+      <div class="mps-box">
+        <small>Listing Price</small>
+        <strong class="${modalListPrice > 0 ? modalListTone : ""}">${modalListPrice > 0 ? escapeHtml(formatPriceRupee(modalListPrice)) : modalPendingTxt}</strong>
+        ${modalListPrice > 0 && modalListPct != null ? `<span class="mps-pct ${modalListTone}">${escapeHtml(formatSignedPct(modalListPct))}</span>` : ""}
+      </div>
+      <div class="mps-box">
+        <small class="mps-live-lbl">${modalMktOpen ? `<span class="live-mkt-dot"></span>Current Price` : "Closing Price"}</small>
+        <strong class="${modalCurrPrice > 0 ? modalCurrTone : ""}">${modalCurrPrice > 0 ? escapeHtml(formatPriceRupee(modalCurrPrice)) : modalPendingTxt}</strong>
+        ${modalCurrPrice > 0 && modalCurrPct != null ? `<span class="mps-pct ${modalCurrTone}">${escapeHtml(formatSignedPct(modalCurrPct))}</span>` : ""}
+      </div>
+    </div>
+  ` : "";
   const modalPriceRowsHtml = (modalListPrice > 0 || modalCurrPrice > 0) ? `
-      ${modalListPrice > 0 ? `<div class="kv-row"><span class="kv-label">Listing Price</span><span class="kv-val ${modalListPct != null ? (modalListPct >= 0 ? "gmp-green" : "gmp-red") : ""}">${escapeHtml(formatPriceRupee(modalListPrice))}${modalListPct != null ? ` (${escapeHtml(formatSignedPct(modalListPct))})` : ""}</span></div>` : ""}
-      ${modalCurrPrice > 0 ? `<div class="kv-row"><span class="kv-label">${modalMktOpen ? "Current Price (Live)" : "Closing Price"}</span><span class="kv-val ${modalCurrPct != null ? (modalCurrPct >= 0 ? "gmp-green" : "gmp-red") : ""}">${escapeHtml(formatPriceRupee(modalCurrPrice))}${modalCurrPct != null ? ` (${escapeHtml(formatSignedPct(modalCurrPct))})` : ""}</span></div>` : ""}
+      ${modalListPrice > 0 ? `<div class="kv-row"><span class="kv-label">Listing Price</span><span class="kv-val ${modalListTone}">${escapeHtml(formatPriceRupee(modalListPrice))}${modalListPct != null ? ` (${escapeHtml(formatSignedPct(modalListPct))})` : ""}</span></div>` : ""}
+      ${modalCurrPrice > 0 ? `<div class="kv-row"><span class="kv-label">${modalMktOpen ? "Current Price (Live)" : "Closing Price"}</span><span class="kv-val ${modalCurrTone}">${escapeHtml(formatPriceRupee(modalCurrPrice))}${modalCurrPct != null ? ` (${escapeHtml(formatSignedPct(modalCurrPct))})` : ""}</span></div>` : ""}
   ` : "";
 
   const advanceLockedHtml = `
@@ -2899,7 +3013,7 @@ function drawModal(ipo, isLoading) {
       <div class="section-heading">📋 Basic Issue Details (Sabke Liye Free)</div>
       <div class="kv-row"><span class="kv-label">Issue Price / Size</span><span class="kv-val">${escapeHtml(ipo.priceBand)} | ${escapeHtml(ipo.issueSize)}</span></div>
       ${modalPriceRowsHtml}
-      <div class="kv-row"><span class="kv-label">Dates / Status</span><span class="kv-val">${escapeHtml(ipo.dates)} (${escapeHtml(getIpoLifecycleInfo(ipo, getTodayIstIso()).label)})</span></div>
+      <div class="kv-row"><span class="kv-label">Dates / Status</span><span class="kv-val">${escapeHtml(ipo.dates)} (${escapeHtml(modalLc.label)})</span></div>
       <div class="kv-row"><span class="kv-label">Subscription (Tot / QIB / NII / Ret)</span><span class="kv-val">${escapeHtml(ipo.subscription.total)} | ${escapeHtml(ipo.subscription.qib)} / ${escapeHtml(ipo.subscription.nii)} / ${escapeHtml(ipo.subscription.retail)}</span></div>
       <div class="kv-row" style="border:none;"><span class="kv-label">Registrar</span><span class="kv-val">${escapeHtml(ipo.registrar)}</span></div>
     </div>
@@ -2973,6 +3087,7 @@ function drawModal(ipo, isLoading) {
           <span class="verdict-pill ${getVerdictClass(ipo.verdict)}" style="font-size:13px;padding:6px 12px;">Faisla: ${escapeHtml(ipo.verdict)}</span>
           <div class="score-big">HD Score: ${ipo.score != null ? `${ipo.score}/10` : "RHP Pending"}</div>
         </div>
+        ${modalHeroPriceStripHtml}
         <div class="summary-text">${escapeHtml(unlocked ? ipo.simpleSummary : `Issue Price ${ipo.priceBand} | Subscription ${ipo.subscription.total}. Full 3-Year Financials aur Company vs Market Demand analysis ke liye niche Login karein.`)}</div>
         <div class="horizon-grid">
           <div class="horizon-box"><small>Listing Gain</small><strong>${escapeHtml(ipo.listingGain)}</strong></div>
@@ -3061,18 +3176,15 @@ function computePostListing2Stage(ipo, customInput) {
   const lcStage = getIpoLifecycleInfo(ipo, getTodayIstIso()).stage;
   const isListedStock = lcStage === "listed";
 
-  // Pre-Open reference for Stage 1: Real Listing Open if available; on already-listed stocks never show "Pre-Listing Est. (Issue + GMP)"
-  const gmpNum = Number(ipo.gmp) || 0;
+  // Pre-Open reference for Stage 1: Real Listing Open (or manual Pre-Open entry) only — never guess Stage-1 Target/SL from GMP before listing
   const stage1Open = hasRealOpen
     ? open
-    : (isListedStock
-      ? (close > 0 ? close : 0)
-      : (issuePrice > 0 ? Math.max(1, Math.round(issuePrice + gmpNum)) : 0));
+    : (isListedStock && close > 0 ? close : 0);
   const stage1OpenSource = hasRealOpen
     ? (ov && ov.open > 0 ? "Entered Pre-Open" : (mq ? `${mq.source} Open` : "Listing Open"))
     : (isListedStock
       ? (close > 0 ? "Latest Market Price" : "Live OHLC Unavailable")
-      : (gmpNum !== 0 ? "Pre-Listing Est. (Issue + GMP)" : "Issue Price (Pre-Open Pending)"));
+      : "Pre-Open Pending");
 
   // --- STAGE 1: LISTING DAY MORNING CHECK ---
   let stage1 = { ready: false };
@@ -3293,9 +3405,11 @@ function buildPostListing2StageHtml(ipo, safeId) {
     <div class="pl-stage-box">
       <div class="pl-stage-head">
         <span class="pl-stage-title">1️⃣ Stage 1: Listing Day Morning Check</span>
-        <span class="pl-signal-pill sig-wait">⏳ Price Band / Pre-Open Pending</span>
+        <span class="pl-signal-pill sig-wait">${data.isListedStock ? "⏳ Live Open Feed N/A" : "⏳ Listing Day Pre-Open Pending"}</span>
       </div>
-      <div class="pl-sub-note">Issue Price aur Pre-Open Listing Price aane par QIB, NII, Fresh Issue % aur P/E ke hisab se exact Morning Signal aur Intraday Target/SL dikhega.</div>
+      <div class="pl-sub-note">${data.isListedStock
+        ? "Is listed stock ka live Open price abhi feed se nahi mila — niche Open price daalkar turant Morning Signal aur Intraday Target/SL check kar sakte hain."
+        : "Andaze (GMP) se koi Intraday Target/SL nahi dikhaya ja raha hai. Listing Day Pre-Open price aane par (ya niche Open price enter karne par) QIB, NII, Fresh Issue % aur P/E ke hisab se exact Morning Signal aur Intraday Target/SL dikhega."}</div>
     </div>
   `;
 
@@ -3763,6 +3877,10 @@ function buildPriceAlertCardInnerHtml(ipo, safeId) {
     `;
   }
 
+  const preListNoteHtml = !ref.isLiveStock ? `
+    <div class="pa-prelist-note">ℹ️ Yeh IPO abhi stock market mein list nahi hua hai — aap alert save kar sakte hain, <b>listing ke baad live market price</b> touch hone par hi notification aayega.</div>
+  ` : "";
+
   const quickChipsHtml = ref.price > 0 ? `
     <div class="pa-quick-row">
       <button type="button" class="pa-quick-chip" onclick="applyPriceAlertOffset('${safeId}', -0.05)">-5% (₹${formatAlertPriceVal(+(ref.price * 0.95).toFixed(2))})</button>
@@ -3790,7 +3908,7 @@ function buildPriceAlertCardInnerHtml(ipo, safeId) {
               <small class="pa-item-status">${
                 a.triggered
                   ? `✅ Triggered @ ₹${formatAlertPriceVal(a.triggeredPrice || a.targetPrice)}${trigTime ? ` • ${trigTime}` : ""}`
-                  : `● Active • Watching live price`
+                  : (ref.isLiveStock ? `● Active • Watching live price` : `● Saved • Triggers after listing`)
               }</small>
             </div>
             <div class="pa-item-actions">
@@ -3808,6 +3926,7 @@ function buildPriceAlertCardInnerHtml(ipo, safeId) {
       <div class="section-heading" style="margin-bottom:0;">🔔 Stock Price Alert${activeCount ? ` <span class="pa-count-badge">${activeCount}</span>` : ""}</div>
       <span class="pa-ref-pill">${escapeHtml(ref.label)}${ref.price > 0 ? `: <b>₹${formatAlertPriceVal(ref.price)}</b>` : ""}</span>
     </div>
+    ${preListNoteHtml}
     ${permBannerHtml}
     <div class="pa-form">
       <div class="pa-input-wrap">
@@ -4088,7 +4207,7 @@ function closePopupOverlay() {
   }
 }
 
-const BUNDLED_APK_VERSION = "v1.4";
+const BUNDLED_APK_VERSION = "v1.5";
 
 function normalizeVersionParts(ver) {
   const clean = String(ver || "1.0").trim().replace(/^v/i, "");
@@ -4109,37 +4228,83 @@ function compareAppVersions(vA, vB) {
   return 0;
 }
 
-let serverLocalApkInfo = { hasLocalApk: false, sizeBytes: 0, version: BUNDLED_APK_VERSION };
+function isMandatoryMajorFlag(notes) {
+  return /^\s*\[MAJOR\]/i.test(String(notes || ""));
+}
+
+function cleanUpdateNotesDisplay(notes) {
+  return String(notes || "").replace(/^\s*\[MAJOR\]\s*/i, "").trim();
+}
+
+function isMajorAppUpdate(remoteVer, localVer, notes, serverIsMajor) {
+  if (isMandatoryMajorFlag(notes) || serverIsMajor === true) return true;
+  const r = normalizeVersionParts(remoteVer);
+  const l = normalizeVersionParts(localVer);
+  // Major (v1 -> v2) or feature-minor (v1.4 -> v1.5) jump counts as major update
+  if (r[0] > l[0]) return true;
+  if (r[0] === l[0] && (r[1] || 0) > (l[1] || 0)) return true;
+  return false;
+}
+
+let serverLocalApkInfo = {
+  hasLocalApk: false,
+  sizeBytes: 0,
+  version: BUNDLED_APK_VERSION,
+  updateNotes: "",
+  isMajor: false,
+  fetched: false,
+};
+let swWaitingUpdateReady = false;
+let lastServerUpdatePollMs = 0;
 
 function getAppConfigSafe() {
   const raw = (window.hdAuth && window.hdAuth.appConfig)
     ? window.hdAuth.appConfig
     : { apkUrl: "", appVersion: BUNDLED_APK_VERSION, updateNotes: "", loaded: false };
   let effectiveVer = raw.appVersion || BUNDLED_APK_VERSION;
-  if (isNativeApkRuntime && window.HdAndroid && typeof window.HdAndroid.getAppVersionName === "function") {
-    try {
-      const nv = String(window.HdAndroid.getAppVersionName() || "").trim();
-      if (nv) {
-        const normNv = /^v/i.test(nv) ? nv : "v" + nv;
-        if (compareAppVersions(normNv, effectiveVer) > 0) effectiveVer = normNv;
+  let effectiveNotes = raw.updateNotes || "";
+  let effectiveIsMajor = isMandatoryMajorFlag(effectiveNotes);
+  let effectiveLoaded = Boolean(raw.loaded);
+
+  if (isNativeApkRuntime) {
+    const installedVer = getLocalAppVersion(effectiveVer);
+    if (compareAppVersions(installedVer, effectiveVer) > 0) effectiveVer = installedVer;
+  } else {
+    if (serverLocalApkInfo.fetched) {
+      effectiveLoaded = true;
+      if (serverLocalApkInfo.version && compareAppVersions(serverLocalApkInfo.version, effectiveVer) >= 0) {
+        if (compareAppVersions(serverLocalApkInfo.version, effectiveVer) > 0) {
+          effectiveVer = serverLocalApkInfo.version;
+          if (serverLocalApkInfo.updateNotes) effectiveNotes = serverLocalApkInfo.updateNotes;
+          if (serverLocalApkInfo.isMajor) effectiveIsMajor = true;
+        } else if (!effectiveNotes && serverLocalApkInfo.updateNotes) {
+          effectiveNotes = serverLocalApkInfo.updateNotes;
+        }
       }
-    } catch (_) {}
-  } else if (serverLocalApkInfo.hasLocalApk && serverLocalApkInfo.version) {
-    if (compareAppVersions(serverLocalApkInfo.version, effectiveVer) > 0) {
-      effectiveVer = serverLocalApkInfo.version;
     }
-  } else if (compareAppVersions(BUNDLED_APK_VERSION, effectiveVer) > 0) {
-    effectiveVer = BUNDLED_APK_VERSION;
+    if (compareAppVersions(BUNDLED_APK_VERSION, effectiveVer) > 0) {
+      effectiveVer = BUNDLED_APK_VERSION;
+    }
   }
-  return { ...raw, appVersion: effectiveVer };
+  return {
+    ...raw,
+    appVersion: effectiveVer,
+    updateNotes: effectiveNotes,
+    isMajor: effectiveIsMajor,
+    loaded: effectiveLoaded,
+  };
 }
 
 function getLocalAppVersion(remoteVersion) {
-  if (isNativeApkRuntime && window.HdAndroid && typeof window.HdAndroid.getAppVersionName === "function") {
-    try {
-      const nativeVer = String(window.HdAndroid.getAppVersionName() || "").trim();
-      if (nativeVer) return /^v/i.test(nativeVer) ? nativeVer : "v" + nativeVer;
-    } catch (_) {}
+  if (isNativeApkRuntime) {
+    let manifestVer = BUNDLED_APK_VERSION;
+    if (window.HdAndroid && typeof window.HdAndroid.getAppVersionName === "function") {
+      try {
+        const nativeVer = String(window.HdAndroid.getAppVersionName() || "").trim();
+        if (nativeVer) manifestVer = /^v/i.test(nativeVer) ? nativeVer : "v" + nativeVer;
+      } catch (_) {}
+    }
+    return compareAppVersions(BUNDLED_APK_VERSION, manifestVer) >= 0 ? BUNDLED_APK_VERSION : manifestVer;
   }
   let savedVer = localStorage.getItem(HD_VERSION_STORAGE_KEY);
   if (savedVer) return savedVer;
@@ -4155,21 +4320,68 @@ function getLocalAppVersion(remoteVersion) {
   return savedVer;
 }
 
+async function pollServerAppVersionUpdate(forceNow = false) {
+  if (isNativeApkRuntime) return;
+  if (!forceNow && Date.now() - lastServerUpdatePollMs < 120000) return;
+  lastServerUpdatePollMs = Date.now();
+  try {
+    const res = await fetch("/api/hdipo/apk-status?t=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) return;
+    const d = await res.json();
+    if (!d) return;
+    serverLocalApkInfo = {
+      hasLocalApk: Boolean(d.hasLocalApk),
+      sizeBytes: Number(d.sizeBytes || 0),
+      version: String(d.version || BUNDLED_APK_VERSION),
+      updateNotes: String(d.updateNotes || ""),
+      isMajor: Boolean(d.isMajor),
+      fetched: true,
+    };
+    if (currentPage === "home") renderIPOs();
+    refreshOpenDrawer();
+    checkStartupPopups();
+  } catch (_) {}
+}
+
 if (!isNativeApkRuntime) {
-  fetch("/api/hdipo/apk-status")
-    .then((r) => (r.ok ? r.json() : null))
-    .then((d) => {
-      if (d && d.hasLocalApk) {
-        serverLocalApkInfo = {
-          hasLocalApk: true,
-          sizeBytes: Number(d.sizeBytes || 0),
-          version: String(d.version || BUNDLED_APK_VERSION),
+  pollServerAppVersionUpdate(true);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      pollServerAppVersionUpdate(false);
+    }
+  });
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      pollServerAppVersionUpdate(false);
+    }
+  }, 10 * 60 * 1000);
+
+  // Instant Service Worker update detection for Web / PWA installs
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.ready
+      .then((reg) => {
+        if (!reg) return;
+        const onNewWorkerReady = () => {
+          swWaitingUpdateReady = true;
+          pollServerAppVersionUpdate(true);
+          if (currentPage === "home") renderIPOs();
+          if (popupOverlay && popupOverlay.classList.contains("hidden")) {
+            openUpdatePopup(false);
+          }
         };
-        if (currentPage === "home") renderIPOs();
-        refreshOpenDrawer();
-      }
-    })
-    .catch(() => {});
+        if (reg.waiting) onNewWorkerReady();
+        reg.addEventListener("updatefound", () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener("statechange", () => {
+            if (nw.state === "installed" && navigator.serviceWorker.controller) {
+              onNewWorkerReady();
+            }
+          });
+        });
+      })
+      .catch(() => {});
+  }
 }
 
 const isInAppWebView = /whatsapp|fban|fbav|instagram|line\/|; wv\)/i.test(navigator.userAgent || "");
@@ -4418,21 +4630,73 @@ async function triggerInstallApp() {
   openInstallPopup();
 }
 
+function sendAppUpdateSystemNotification(remoteVer, notes, isMajor) {
+  const notifKey = `hdUpdateNotifSent_${remoteVer}`;
+  try {
+    if (sessionStorage.getItem(notifKey)) return;
+    sessionStorage.setItem(notifKey, "1");
+  } catch (_) {}
+
+  const cleanNotes = cleanUpdateNotesDisplay(notes);
+  const title = isMajor
+    ? `🚀 HD IPO Major Update (${remoteVer})`
+    : `🔔 HD IPO Update Available (${remoteVer})`;
+  const body = cleanNotes || "Naye live IPO features aur fixes ready hain — tap karke update karein.";
+
+  if (typeof getNotificationPermissionState === "function" && getNotificationPermissionState() === "granted") {
+    const opts = {
+      body,
+      icon: "/pwa-192x192.png",
+      badge: "/pwa-192x192.png",
+      tag: `hd-app-update-${remoteVer}`,
+      renotify: true,
+    };
+    try {
+      const n = new Notification(title, opts);
+      n.onclick = () => {
+        try {
+          window.focus();
+          openUpdatePopup(false);
+          n.close();
+        } catch (_) {}
+      };
+    } catch (_) {
+      if (navigator.serviceWorker && navigator.serviceWorker.ready) {
+        navigator.serviceWorker.ready
+          .then((reg) => {
+            if (reg && typeof reg.showNotification === "function") {
+              return reg.showNotification(title, opts);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }
+}
+
 // ===== APP UPDATE POPUP (Har Baar Open Par Aayega Jab Tak Update Now Na Ho) =====
 function openUpdatePopup(isPreview = false) {
   if (!popupOverlay) return;
   const cfg = getAppConfigSafe();
-  const remoteVer = cfg.appVersion || "v1.1";
-  const localVer = isPreview ? "v1.0" : getLocalAppVersion(remoteVer);
-  const notes = (cfg.updateNotes || "").trim();
+  const remoteVer = cfg.appVersion || BUNDLED_APK_VERSION;
+  const localVer = isPreview ? "v1.4" : getLocalAppVersion(remoteVer);
+  const rawNotes = (cfg.updateNotes || "").trim();
+  const notes = cleanUpdateNotesDisplay(rawNotes);
+  const isMajor = isPreview ? true : isMajorAppUpdate(remoteVer, localVer, rawNotes, cfg.isMajor);
+  const isMandatory = !isPreview && isMandatoryMajorFlag(rawNotes);
+  const hasApk = hasAnyApkAvailable(cfg);
+
+  const primaryBtnText = isNativeApkRuntime
+    ? `🚀 Update APK Now (${remoteVer})`
+    : `🚀 Update App Now (${remoteVer})`;
 
   popupOverlay.innerHTML = `
     <div class="hd-popup-card update-card">
-      <button class="hd-popup-x" onclick="cancelUpdatePopup()" aria-label="Close">✕</button>
+      ${isMandatory ? "" : `<button class="hd-popup-x" onclick="cancelUpdatePopup()" aria-label="Close">✕</button>`}
       <div class="hd-popup-brand">
         <img src="pwa-192x192.png" alt="HD IPO" class="hd-popup-icon">
         <div>
-          <div class="hd-popup-badge update-badge">${isPreview ? "PREVIEW • " : ""}UPDATE AVAILABLE</div>
+          <div class="hd-popup-badge update-badge">${isPreview ? "PREVIEW • " : ""}${isMajor ? "MAJOR UPDATE AVAILABLE" : "UPDATE AVAILABLE"}</div>
           <h3 class="hd-popup-title">Update HD IPO Live</h3>
         </div>
       </div>
@@ -4444,7 +4708,9 @@ function openUpdatePopup(isPreview = false) {
       </div>
 
       <p class="hd-popup-desc">
-        A new version of <b>HD IPO Live</b> is ready with improved live IPO tracking, faster performance, and stability enhancements.
+        ${isMajor
+          ? `<b>Major Update (${escapeHtml(remoteVer)})</b> ready hai! Naye live features aur zaroori fixes bina update kiye nahi milenge — abhi 1-tap mein update karein.`
+          : `<b>HD IPO Live (${escapeHtml(remoteVer)})</b> ka naya version aa gaya hai — fast live IPO tracking aur stability improvements ke liye update karein.`}
       </p>
 
       ${notes ? `
@@ -4457,15 +4723,35 @@ function openUpdatePopup(isPreview = false) {
       <div id="updatePopupStatus" class="hd-popup-status hidden"></div>
 
       <button id="popupUpdateNowBtn" class="hd-popup-btn-primary" onclick="runAppUpdateNow(${isPreview ? "true" : "false"})">
-        Update Now
+        ${escapeHtml(primaryBtnText)}
       </button>
 
-      <button class="hd-popup-btn-cancel" style="width:100%;margin-top:8px;" onclick="cancelUpdatePopup()">
-        Not Now
-      </button>
+      ${(!isNativeApkRuntime && hasApk && isAndroidDevice) ? `
+        <button class="hd-popup-btn-outline" style="width:100%;margin-top:8px;" onclick="downloadUpdatedApkFromPopup()">
+          ⬇️ Download Android APK (${escapeHtml(remoteVer)})
+        </button>
+      ` : ""}
+
+      ${isMandatory ? "" : `
+        <button class="hd-popup-btn-cancel" style="width:100%;margin-top:8px;" onclick="cancelUpdatePopup()">
+          Later
+        </button>
+      `}
     </div>
   `;
   popupOverlay.classList.remove("hidden");
+}
+
+function downloadUpdatedApkFromPopup() {
+  const cfg = getAppConfigSafe();
+  const remoteVer = cfg.appVersion || BUNDLED_APK_VERSION;
+  startApkFileDownload(cfg.apkUrl, remoteVer);
+  showNotice(`⬇️ HD-IPO-${remoteVer}-base.apk download shuru ho gaya! Tap karke Update karein.`);
+  const statusEl = document.getElementById("updatePopupStatus");
+  if (statusEl) {
+    statusEl.innerHTML = `<b>APK Download Started (${escapeHtml(remoteVer)})</b><br>Download complete hone par tap karke <b>Update</b> select karein (purana data safe rahega).`;
+    statusEl.classList.remove("hidden");
+  }
 }
 
 function cancelUpdatePopup() {
@@ -4525,8 +4811,7 @@ window.__hdApkUpdateProgress = function (pct, message, state) {
 
 async function runAppUpdateNow(isPreview = false) {
   const cfg = getAppConfigSafe();
-  const remoteVer = cfg.appVersion || "v1.0";
-  const hasApk = hasAnyApkAvailable(cfg);
+  const remoteVer = cfg.appVersion || BUNDLED_APK_VERSION;
   const statusEl = document.getElementById("updatePopupStatus");
 
   if (isPreview) {
@@ -4544,29 +4829,16 @@ async function runAppUpdateNow(isPreview = false) {
       return;
     }
     if (statusEl) {
-      statusEl.innerHTML = `<b>Update Link Missing</b><br>Owner ne abhi naya APK link publish nahi kiya hai.`;
+      statusEl.innerHTML = `<b>Update Link Missing</b><br>Owner Settings se naya public APK link publish karein ya latest APK install karein.`;
       statusEl.classList.remove("hidden");
     }
     return;
   }
 
+  // 2) Web / PWA: Save latest version, clear old SW caches, activate waiting SW & reload fresh!
   try { localStorage.setItem(HD_VERSION_STORAGE_KEY, remoteVer); } catch (_) {}
-
-  if (hasApk) {
-    startApkFileDownload(cfg.apkUrl, remoteVer);
-    showNotice(`HD IPO ${remoteVer} update download shuru ho gaya hai.`);
-    if (statusEl) {
-      statusEl.innerHTML = `
-        <b>Update Download Started (${escapeHtml(remoteVer)})</b><br>
-        Download complete hone par file open karke <b>Update</b> select karein.
-      `;
-      statusEl.classList.remove("hidden");
-    }
-    return;
-  }
-
-  // PWA / Web update: clear caches, update Service Worker, and reload fresh!
-  showNotice(`HD IPO ${remoteVer} update ho raha hai...`);
+  swWaitingUpdateReady = false;
+  showNotice(`🚀 HD IPO ${remoteVer} update ho raha hai...`);
   try {
     if ("caches" in window) {
       const keys = await caches.keys();
@@ -4574,7 +4846,14 @@ async function runAppUpdateNow(isPreview = false) {
     }
     if ("serviceWorker" in navigator) {
       const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.map(r => r.update().catch(() => {})));
+      await Promise.all(
+        regs.map((r) => {
+          if (r.waiting) {
+            try { r.waiting.postMessage({ type: "SKIP_WAITING" }); } catch (_) {}
+          }
+          return r.update().catch(() => {});
+        })
+      );
     }
   } catch (_) {}
   window.location.reload();
@@ -4582,15 +4861,17 @@ async function runAppUpdateNow(isPreview = false) {
 
 function checkStartupPopups() {
   const cfg = getAppConfigSafe();
-  const remoteVer = cfg.appVersion || "v1.0";
+  const remoteVer = cfg.appVersion || BUNDLED_APK_VERSION;
   const localVer = getLocalAppVersion(remoteVer);
 
   // Inside native APK, only prompt when a newer version AND direct download link are live
   if (isNativeApkRuntime && !hasAnyApkAvailable(cfg)) return;
 
-  // Show Update popup whenever a newer appVersion has been published (even if user skipped an older version earlier)
-  if (cfg.loaded && compareAppVersions(remoteVer, localVer) > 0 && lastPromptedUpdateVersion !== remoteVer) {
+  const hasNewerVersion = cfg.loaded && compareAppVersions(remoteVer, localVer) > 0;
+  if ((hasNewerVersion || swWaitingUpdateReady) && lastPromptedUpdateVersion !== remoteVer) {
     lastPromptedUpdateVersion = remoteVer;
+    const isMajor = isMajorAppUpdate(remoteVer, localVer, cfg.updateNotes, cfg.isMajor);
+    sendAppUpdateSystemNotification(remoteVer, cfg.updateNotes, isMajor);
     openUpdatePopup(false);
   }
 }
@@ -5211,14 +5492,17 @@ document.addEventListener("keydown", (e) => {
 async function checkForUpdatesManual() {
   showNotice("Checking for updates...");
   try {
+    if (!isNativeApkRuntime) {
+      await pollServerAppVersionUpdate(true);
+    }
     if (window.hdAuth && typeof window.hdAuth.loadAppConfig === "function") {
       await window.hdAuth.loadAppConfig();
     }
   } catch (_) {}
   const cfg = getAppConfigSafe();
-  const remoteVer = cfg.appVersion || "v1.0";
+  const remoteVer = cfg.appVersion || BUNDLED_APK_VERSION;
   const localVer = getLocalAppVersion(remoteVer);
-  if (compareAppVersions(remoteVer, localVer) > 0) {
+  if (compareAppVersions(remoteVer, localVer) > 0 || swWaitingUpdateReady) {
     openUpdatePopup(false);
   } else {
     showNotice(`HD IPO Live is up to date (${remoteVer}).`);
@@ -5317,9 +5601,13 @@ function openSettingsModal() {
           </div>
           <div class="form-field">
             <label>Update Note (Kya Naya Hai)</label>
-            <input type="text" id="settingsApkNotes" value="${escapeHtml(cfg.updateNotes || "")}" placeholder="Lot Calculator, Pull-to-Refresh & Fast Live GMP" maxlength="240">
+            <input type="text" id="settingsApkNotes" value="${escapeHtml(cleanUpdateNotesDisplay(cfg.updateNotes || ""))}" placeholder="Live Listing Price, Price Alerts & Major Fixes" maxlength="225">
           </div>
         </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:#1e3a8a;margin-bottom:10px;cursor:pointer;">
+          <input type="checkbox" id="settingsMajorUpdate" ${isMandatoryMajorFlag(cfg.updateNotes) ? "checked" : ""} style="width:16px;height:16px;accent-color:#1d4ed8;">
+          <span>🚀 Major Update (Sabhi phones par Mandatory Update Notification dikhao)</span>
+        </label>
         <button id="saveOwnerApkBtn" class="btn-primary-full" style="margin-top:0;background:#1d4ed8;" onclick="handleOwnerSettingsApkSave()">🚀 Save &amp; Push Update to All Phones</button>
       </div>
   ` : "";
@@ -5402,7 +5690,9 @@ async function handleOwnerSettingsApkSave() {
   if (!window.hdAuth) return showNotice("App config load ho raha hai, 2 second baad try karein.");
   const urlVal = (document.getElementById("settingsApkUrl")?.value || "").trim();
   const verVal = (document.getElementById("settingsApkVer")?.value || BUNDLED_APK_VERSION).trim();
-  const notesVal = (document.getElementById("settingsApkNotes")?.value || "").trim();
+  const rawNotesVal = cleanUpdateNotesDisplay(document.getElementById("settingsApkNotes")?.value || "");
+  const isMajorChecked = Boolean(document.getElementById("settingsMajorUpdate")?.checked);
+  const notesVal = isMajorChecked ? `[MAJOR] ${rawNotesVal || "Important major update with new live features"}`.slice(0, 240) : rawNotesVal;
   const btn = document.getElementById("saveOwnerApkBtn");
 
   if (!urlVal || !/^https:\/\/.+/i.test(urlVal)) {
@@ -5419,7 +5709,7 @@ async function handleOwnerSettingsApkSave() {
       }
     }
     await window.hdAuth.saveAppConfig(urlVal, verVal, notesVal);
-    showNotice(`✅ ${verVal} Push Ho Gaya! Ab sabhi installed Mobile Apps mein turant Update Available (${verVal}) dikhega!`);
+    showNotice(`✅ ${verVal} Push Ho Gaya! Ab sabhi installed Mobile Apps mein turant ${isMajorChecked ? "Mandatory Major Update" : "Update Available"} (${verVal}) notification dikhega!`);
     openSettingsModal();
   } catch (err) {
     if (btn) { btn.disabled = false; btn.textContent = "🚀 Save & Push Update to All Phones"; }

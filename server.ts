@@ -3,7 +3,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
 import { fetchIpoFinancialsReport } from './ipoFinancials.ts';
 import { buildHdIpoAndroidProjectZip } from './androidApkProject.ts';
 
@@ -11,7 +10,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const LIVE_CACHE_TTL_MS = 60 * 1000;
 
 interface GroundingSource {
@@ -880,55 +878,6 @@ async function getHdIpoCardsMeta(forceRefresh = false): Promise<CardMetaItem[]> 
   return items;
 }
 
-function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-function extractGroundingSources(response: unknown): GroundingSource[] {
-  const resp = response as {
-    candidates?: Array<{
-      groundingMetadata?: {
-        groundingChunks?: Array<{
-          web?: { uri?: string; title?: string };
-        }>;
-      };
-    }>;
-  };
-  const chunks = resp?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-  const seen = new Set<string>();
-  const sources: GroundingSource[] = [];
-  for (const chunk of chunks) {
-    const uri = chunk?.web?.uri;
-    const title = chunk?.web?.title || uri || 'Source';
-    if (uri && !seen.has(uri)) {
-      seen.add(uri);
-      sources.push({ title, uri });
-    }
-  }
-  return sources.slice(0, 8);
-}
-
-function extractJsonBlock(rawText: string): string {
-  const trimmed = rawText.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced && fenced[1]) return fenced[1].trim();
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
-  }
-  return trimmed;
-}
-
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -1011,16 +960,36 @@ async function startServer() {
     }
   };
 
-  const HOSTED_APK_VERSION = 'v1.4';
+  const HOSTED_APK_VERSION = 'v1.5';
+  const HOSTED_UPDATE_NOTES =
+    'Live Listing & Current Price (Mainboard + NSE SME), Stock Price Alerts, Stage-Aware Analysis & Auto Update Alerts';
+  const HOSTED_IS_MAJOR_UPDATE = true;
 
   app.get('/api/hdipo/apk-status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const localApk = findLocalBaseApk();
     if (localApk) {
       const st = fs.statSync(localApk);
-      res.json({ ok: true, hasLocalApk: true, sizeBytes: st.size, fileName: 'base.apk', version: HOSTED_APK_VERSION });
+      res.json({
+        ok: true,
+        hasLocalApk: true,
+        sizeBytes: st.size,
+        fileName: 'base.apk',
+        version: HOSTED_APK_VERSION,
+        updateNotes: HOSTED_UPDATE_NOTES,
+        isMajor: HOSTED_IS_MAJOR_UPDATE,
+      });
       return;
     }
-    res.json({ ok: true, hasLocalApk: false, sizeBytes: 0, fileName: 'base.apk', version: HOSTED_APK_VERSION });
+    res.json({
+      ok: true,
+      hasLocalApk: false,
+      sizeBytes: 0,
+      fileName: 'base.apk',
+      version: HOSTED_APK_VERSION,
+      updateNotes: HOSTED_UPDATE_NOTES,
+      isMajor: HOSTED_IS_MAJOR_UPDATE,
+    });
   });
 
   const handleBaseApkDownload = async (req: express.Request, res: express.Response) => {
@@ -1241,7 +1210,7 @@ async function startServer() {
   async function resolveIndianYahooSymbol(symbol: string, name: string, board: string): Promise<string[]> {
     const candidates: string[] = [];
     const cleanSym = symbol.toUpperCase().replace(/[^A-Z0-9&-]/g, '').trim();
-    const prefSuffix = board === 'sme' ? ['.NS', '.BO'] : ['.NS', '.BO'];
+    const prefSuffix = board === 'sme' ? ['-SM.NS', '.NS', '.BO'] : ['.NS', '.BO', '-SM.NS'];
     if (cleanSym && cleanSym.length >= 2 && cleanSym.length <= 20) {
       for (const sfx of prefSuffix) candidates.push(`${cleanSym}${sfx}`);
     }
@@ -1274,7 +1243,7 @@ async function startServer() {
         // ignore search failure and try direct symbol candidates
       }
     }
-    return candidates.slice(0, 4);
+    return candidates.slice(0, 6);
   }
 
   async function fetchYahooQuoteBundle(ticker: string, listingIso: string): Promise<Record<string, unknown> | null> {
@@ -1543,7 +1512,7 @@ async function startServer() {
     }
   });
 
-  // Live IPO Lookup: checks live Chittorgarh directory first (instant, zero quota), falls back to Gemini Search Grounding only if not found
+  // Live IPO Lookup: checks live Chittorgarh directory (instant, 100% free public feed)
   app.post('/api/ipo/lookup', async (req, res) => {
     const queryText =
       typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 120) : '';
@@ -1601,43 +1570,10 @@ async function startServer() {
         return;
       }
 
-      const ai = getAiClient();
-      if (!ai) {
-        res.status(404).json({
-          error: `No live IPO matching "${queryText}" was found in the current NSE/BSE IPO directory.`,
-        });
-        return;
-      }
-
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const prompt = [
-        `Search the web for the latest live IPO details for "${queryText}" in India (as of ${todayIso}).`,
-        'Return ONLY a valid JSON object with fields: companyName, board ("mainboard"|"sme"), status ("open"|"upcoming"|"closed"|"listed"), openDate, closeDate, allotmentDate, listingDate, priceBand, lotSize (number), minInvestment, issueSize, gmp, subscriptionTotal, subscriptionQib, subscriptionNii, subscriptionRetail, registrar, overview.',
-      ].join('\n');
-
-      const response = await ai.models.generateContent({
-        model: FALLBACK_GEMINI_MODEL,
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      });
-
-      const parsed = JSON.parse(extractJsonBlock(response.text ?? '')) as Record<string, unknown>;
-      res.json({
-        ipo: parsed,
-        sources: extractGroundingSources(response),
-        fetchedAt: new Date().toISOString(),
+      res.status(404).json({
+        error: `No live IPO matching "${queryText}" was found in the current NSE/BSE IPO directory.`,
       });
     } catch (error) {
-      const rawMsg = error instanceof Error ? error.message : String(error);
-      if (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED')) {
-        res.status(429).json({
-          error:
-            'Search quota limit reached on the current API key. Try searching an active IPO from the live table, or select a billing-enabled API key in Settings > Secrets.',
-        });
-        return;
-      }
       console.error('IPO lookup error:', error);
       res.status(502).json({
         error: `Could not find live IPO details for "${queryText}". Try a shorter company name.`,
